@@ -95,6 +95,9 @@ export function MeetingNotesView() {
   const [summaryView, setSummaryView] = useState('live') // 'live' | 'minutes'
   const [summaryBusy, setSummaryBusy] = useState(false)
   const [minutesBusy, setMinutesBusy] = useState(false)
+  const [minutesReviseDraft, setMinutesReviseDraft] = useState('')
+  const [editingMinutes, setEditingMinutes] = useState(false)
+  const [editingMinutesText, setEditingMinutesText] = useState('')
   const [copiedFlag, setCopiedFlag] = useState(false)
 
   const [noteDraft, setNoteDraft] = useState('')
@@ -461,6 +464,7 @@ export function MeetingNotesView() {
   const handleGenerateMinutes = async () => {
     if (!activeMeeting || minutesBusy) return
     setMinutesBusy(true)
+    setEditingMinutes(false)
     try {
       const res = await meetingApi.generateMinutes(activeMeeting.id, selectedModel)
       setActiveMeeting(res.meeting)
@@ -469,6 +473,46 @@ export function MeetingNotesView() {
       showBanner('error', err.message || String(err))
     } finally {
       setMinutesBusy(false)
+    }
+  }
+
+  const handleReviseMinutes = async (presetInstruction) => {
+    if (!activeMeeting || minutesBusy) return
+    const instruction = (typeof presetInstruction === 'string' ? presetInstruction : minutesReviseDraft).trim()
+    if (!instruction) return
+    setMinutesBusy(true)
+    setEditingMinutes(false)
+    if (typeof presetInstruction !== 'string') setMinutesReviseDraft('')
+    try {
+      const res = await meetingApi.reviseMinutes(activeMeeting.id, instruction, selectedModel)
+      setActiveMeeting(res.meeting)
+      setSummaryView('minutes')
+    } catch (err) {
+      showBanner('error', err.message || String(err))
+    } finally {
+      setMinutesBusy(false)
+    }
+  }
+
+  const handleSaveManualMinutes = async () => {
+    if (!activeMeeting) return
+    try {
+      const res = await meetingApi.saveMinutes(activeMeeting.id, { minutes: editingMinutesText })
+      setActiveMeeting(res.meeting)
+      setEditingMinutes(false)
+    } catch (err) {
+      showBanner('error', err.message || String(err))
+    }
+  }
+
+  const handleUndoMinutes = async () => {
+    if (!activeMeeting || !activeMeeting.previousFinalMinutes) return
+    try {
+      const res = await meetingApi.saveMinutes(activeMeeting.id, { action: 'undo' })
+      setActiveMeeting(res.meeting)
+      setEditingMinutes(false)
+    } catch (err) {
+      showBanner('error', err.message || String(err))
     }
   }
 
@@ -963,6 +1007,22 @@ export function MeetingNotesView() {
             disabled: !activeMeeting || minutesBusy || (!(activeMeeting.segments || []).length && !(activeMeeting.notes || []).length),
             onClick: () => void handleGenerateMinutes(),
           }, minutesBusy ? t('summary.generatingMinutes') : t('summary.genMinutes')),
+          summaryView === 'minutes' && activeMeeting?.finalMinutes && !editingMinutes
+            ? h('button', {
+                className: 'dmn-btn dmn-btn-sm',
+                onClick: () => {
+                  setEditingMinutesText(activeMeeting.finalMinutes || '')
+                  setEditingMinutes(true)
+                },
+              }, t('minutes.edit'))
+            : null,
+          summaryView === 'minutes' && activeMeeting?.previousFinalMinutes
+            ? h('button', {
+                className: 'dmn-btn dmn-btn-sm',
+                disabled: minutesBusy,
+                onClick: () => void handleUndoMinutes(),
+              }, t('minutes.undo'))
+            : null,
           h('button', {
             className: 'dmn-btn dmn-btn-sm',
             disabled: !activeMeeting,
@@ -972,11 +1032,36 @@ export function MeetingNotesView() {
       ),
       h('div', { className: 'dmn-scroll' },
         summaryView === 'minutes'
-          ? (activeMeeting?.finalMinutes
-              ? h('div', { className: 'dmn-card' },
-                  h('pre', { className: 'dmn-pre' }, activeMeeting.finalMinutes),
+          ? (editingMinutes
+              ? h('div', { className: 'dmn-card', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                  h('textarea', {
+                    className: 'dmn-textarea',
+                    style: { width: '100%', minHeight: '320px', fontFamily: 'var(--ds-font-family-code, monospace)' },
+                    value: editingMinutesText,
+                    onChange: (e) => setEditingMinutesText(e.target.value),
+                  }),
+                  h('div', { style: { display: 'flex', gap: '6px' } },
+                    h('button', { className: 'dmn-btn dmn-btn-primary dmn-btn-sm', onClick: () => void handleSaveManualMinutes() }, t('transcript.save')),
+                    h('button', { className: 'dmn-btn dmn-btn-sm', onClick: () => setEditingMinutes(false) }, t('transcript.cancel')),
+                  ),
                 )
-              : h('div', { className: 'dmn-empty' }, t('summary.empty')))
+              : (activeMeeting?.finalMinutes
+                  ? h(Fragment, null,
+                      h('div', { className: 'dmn-chips' },
+                        ['minutes.chip1', 'minutes.chip2', 'minutes.chip3', 'minutes.chip4'].map((k) =>
+                          h('button', {
+                            key: k,
+                            className: 'dmn-chip',
+                            disabled: minutesBusy,
+                            onClick: () => void handleReviseMinutes(t(k)),
+                          }, t(k)),
+                        ),
+                      ),
+                      h('div', { className: 'dmn-card' },
+                        h('pre', { className: 'dmn-pre' }, activeMeeting.finalMinutes),
+                      ),
+                    )
+                  : h('div', { className: 'dmn-empty' }, t('summary.empty'))))
           : (!s
               ? h('div', { className: 'dmn-empty' }, t('summary.empty'))
               : h(Fragment, null,
@@ -1024,6 +1109,29 @@ export function MeetingNotesView() {
                     : null,
                 )),
       ),
+      summaryView === 'minutes' && activeMeeting && !editingMinutes
+        ? h('div', { className: 'dmn-composer' },
+            h('textarea', {
+              className: 'dmn-textarea',
+              rows: 2,
+              disabled: minutesBusy || (!(activeMeeting.segments || []).length && !(activeMeeting.notes || []).length),
+              value: minutesReviseDraft,
+              placeholder: t('minutes.revisePlaceholder'),
+              onChange: (e) => setMinutesReviseDraft(e.target.value),
+              onKeyDown: (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  void handleReviseMinutes()
+                }
+              },
+            }),
+            h('button', {
+              className: 'dmn-btn dmn-btn-primary',
+              disabled: minutesBusy || !minutesReviseDraft.trim(),
+              onClick: () => void handleReviseMinutes(),
+            }, minutesBusy ? t('minutes.revising') : t('minutes.reviseSend')),
+          )
+        : null,
     )
   }
 

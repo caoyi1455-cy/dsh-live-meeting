@@ -66,6 +66,18 @@ export const meetingApi = {
   generateMinutes(meetingId, model) {
     return requestJson('/minutes', { method: 'POST', body: JSON.stringify({ meetingId, ...(model ? { model } : {}) }) })
   },
+  reviseMinutes(meetingId, instruction, model) {
+    return requestJson('/minutes/revise', {
+      method: 'POST',
+      body: JSON.stringify({ meetingId, instruction, ...(model ? { model } : {}) }),
+    })
+  },
+  saveMinutes(meetingId, payload) {
+    return requestJson('/minutes/save', {
+      method: 'POST',
+      body: JSON.stringify({ meetingId, ...payload }),
+    })
+  },
   askMeeting(meetingId, question, model) {
     return requestJson('/ask', { method: 'POST', body: JSON.stringify({ meetingId, question, ...(model ? { model } : {}) }) })
   },

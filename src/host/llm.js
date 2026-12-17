@@ -403,3 +403,36 @@ export async function generateFinalMinutes(ctx, meeting, options = {}, signal) {
   )
   return { minutes: text, modelLabel }
 }
+
+const REVISE_MINUTES_SYSTEM = [
+  'You are a professional meeting secretary revising an existing Markdown meeting minutes draft according to the user\'s explicit instructions.',
+  'Follow the user\'s revision request faithfully (tone, length, structure, format, focus, added details from the transcript, etc.).',
+  'Rules:',
+  '- Cross-check against the original transcript and manual notes so every fact, number, owner, and date remains 100% grounded.',
+  '- Never fabricate details that do not exist in the transcript or notes.',
+  '- Return ONLY the revised Markdown meeting minutes (no meta commentary like "Here is the revised version").',
+  '- Keep the language matching the user\'s instruction or the meeting language.',
+].join('\n')
+
+/**
+ * Revise existing Markdown meeting minutes according to a natural-language user instruction.
+ */
+export async function reviseFinalMinutes(ctx, meeting, instruction, options = {}, signal) {
+  const actualSignal = options instanceof AbortSignal ? options : signal
+  const modelRoute = options instanceof AbortSignal ? undefined : options?.modelRoute
+  const cleanInstruction = String(instruction || '').trim()
+  if (!cleanInstruction) throw new Error('Revision instruction cannot be empty')
+  const context = buildMeetingContextText(meeting, 52_000)
+  const currentDraft = (meeting.finalMinutes || '').trim()
+  const userText = [
+    currentDraft ? `[Current Meeting Minutes Draft]\n${currentDraft}` : '[Current Meeting Minutes Draft]\n(none yet — generate directly according to the instruction below)',
+    `\n[Original Meeting Transcript & Notes]\n${context}`,
+    `\n[User Revision Instruction]\n${cleanInstruction}`,
+  ].join('\n')
+  const { text, modelLabel } = await streamModel(
+    ctx,
+    { system: REVISE_MINUTES_SYSTEM, userText, modelRoute, temperature: 0.25, timeoutMs: 90_000 },
+    actualSignal,
+  )
+  return { minutes: text, modelLabel }
+}

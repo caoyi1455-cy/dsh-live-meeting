@@ -11,6 +11,7 @@ import {
   listAvailableModels,
   resolveDefaultModel,
   resolveEffectiveModel,
+  reviseFinalMinutes,
 } from './llm.js'
 import { getSttStatus, prepareSttProvider, transcribeAudioChunk } from './stt.js'
 import { applyGlossary, parseGlossaryRules } from '../shared/glossary.js'
@@ -382,11 +383,67 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       const { minutes, modelLabel } = await generateFinalMinutes(ctx, meeting, { modelRoute }, requestAbortSignal(req))
       const latest = store.getMeeting(meeting.id)
       if (!latest) return sendJson(res, 404, { ok: false, error: 'Meeting not found' })
+      if (latest.finalMinutes && latest.finalMinutes.trim()) {
+        latest.previousFinalMinutes = latest.finalMinutes
+      }
       latest.finalMinutes = minutes
       latest.finalMinutesModel = modelLabel
       latest.finalMinutesUpdatedAt = new Date().toISOString()
       const saved = store.saveMeeting(latest, 'minutes-updated')
       sendJson(res, 200, { ok: true, meeting: saved, model: modelLabel })
+    }),
+
+    route('/minutes/revise', async (req, res) => {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method not allowed' })
+      const body = await readJsonBody(req)
+      const meeting = store.getMeeting(body.meetingId)
+      if (!meeting) return sendJson(res, 404, { ok: false, error: 'Meeting not found' })
+      const modelRoute = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : store.getSettings().model
+      const { minutes, modelLabel } = await reviseFinalMinutes(
+        ctx,
+        meeting,
+        body.instruction,
+        { modelRoute },
+        requestAbortSignal(req),
+      )
+      const latest = store.getMeeting(meeting.id)
+      if (!latest) return sendJson(res, 404, { ok: false, error: 'Meeting not found' })
+      if (latest.finalMinutes && latest.finalMinutes.trim()) {
+        latest.previousFinalMinutes = latest.finalMinutes
+      }
+      latest.finalMinutes = minutes
+      latest.finalMinutesModel = modelLabel
+      latest.finalMinutesUpdatedAt = new Date().toISOString()
+      const saved = store.saveMeeting(latest, 'minutes-updated')
+      sendJson(res, 200, { ok: true, meeting: saved, model: modelLabel })
+    }),
+
+    route('/minutes/save', async (req, res) => {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method not allowed' })
+      const body = await readJsonBody(req)
+      const meeting = store.getMeeting(body.meetingId)
+      if (!meeting) return sendJson(res, 404, { ok: false, error: 'Meeting not found' })
+      if (body.action === 'undo') {
+        if (!meeting.previousFinalMinutes) {
+          return sendJson(res, 400, { ok: false, error: 'No previous version to restore' })
+        }
+        const current = meeting.finalMinutes
+        meeting.finalMinutes = meeting.previousFinalMinutes
+        meeting.previousFinalMinutes = current || ''
+        meeting.finalMinutesUpdatedAt = new Date().toISOString()
+        const saved = store.saveMeeting(meeting, 'minutes-updated')
+        return sendJson(res, 200, { ok: true, meeting: saved })
+      }
+      if (typeof body.minutes !== 'string') {
+        return sendJson(res, 400, { ok: false, error: 'Missing minutes content' })
+      }
+      if (meeting.finalMinutes && meeting.finalMinutes !== body.minutes) {
+        meeting.previousFinalMinutes = meeting.finalMinutes
+      }
+      meeting.finalMinutes = body.minutes
+      meeting.finalMinutesUpdatedAt = new Date().toISOString()
+      const saved = store.saveMeeting(meeting, 'minutes-updated')
+      sendJson(res, 200, { ok: true, meeting: saved })
     }),
 
     route('/ask', async (req, res) => {

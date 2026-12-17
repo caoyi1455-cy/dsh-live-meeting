@@ -11,7 +11,7 @@ import { formatElapsed, formatSrtTime, renderMeetingMarkdown, renderMeetingSrt }
 import { encodeWav16k, resampleTo16k } from '../src/client/audio.js'
 import { MeetingStore } from '../src/host/store.js'
 import { isMeaningfulTranscript, transcribeAudioChunk, validateCanonicalWave } from '../src/host/stt.js'
-import { askAboutMeeting, generateFinalMinutes, generateLiveSummary, listAvailableModels, parseSummaryJson } from '../src/host/llm.js'
+import { askAboutMeeting, generateFinalMinutes, generateLiveSummary, listAvailableModels, parseSummaryJson, reviseFinalMinutes } from '../src/host/llm.js'
 import { createMeetingRoutes } from '../src/host/routes.js'
 import { buildMeetingTools } from '../src/host/tools.js'
 
@@ -164,6 +164,8 @@ test('STT + system-default LLM bridge works without hardcoded model routes', asy
 
   const minRes = await generateFinalMinutes(mockCtx, meeting)
   assert.ok(minRes.minutes.length > 0)
+  const revRes = await reviseFinalMinutes(mockCtx, { ...meeting, finalMinutes: minRes.minutes }, '精简到 200 字')
+  assert.ok(revRes.minutes.length > 0)
   assert.equal(parseSummaryJson('```json\n{"overview":"ok"}\n```').overview, 'ok')
 })
 

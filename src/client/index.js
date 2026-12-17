@@ -5,7 +5,7 @@
  * panel (`main`) via `ctx.slots.inject`, never throwing during shell boot.
  */
 
-const PLUGIN_NAME = 'dsh-meeting-notes'
+const PLUGIN_NAME = 'dsh-live-meeting'
 const MEETING_NOTES_PANEL_ID = 'meeting-notes'
 const PANEL_ORDER = 25
 

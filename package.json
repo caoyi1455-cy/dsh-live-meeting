@@ -1,8 +1,8 @@
 {
-  "name": "dsh-meeting-notes",
+  "name": "dsh-live-meeting",
   "version": "0.1.0",
-  "description": "Real-time AI meeting recorder and notes plugin for DeepSeek Harness: live microphone transcription, rolling AI summary, timestamped notes, in-meeting Q&A, custom glossary correction, and Markdown export.",
-  "icon": "icon.svg",
+  "description": "Real-time AI meeting recorder and notes plugin for DeepSeek Harness: live microphone transcription, rolling AI summary, timestamped notes, in-meeting Q&A, model selector, AI minutes revision, and Markdown/SRT/WAV export.",
+  "icon": "assets/icon-180.png",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -38,6 +38,7 @@
     "lib/index.js",
     "lib/client.js",
     "src/**/*.js",
+    "assets/icon-180.png",
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json",
@@ -59,8 +60,9 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/caoyi1455-cy/dsh-meeting-notes.git"
+    "url": "https://github.com/caoyi1455-cy/dsh-live-meeting.git"
   },
+  "homepage": "https://github.com/caoyi1455-cy/dsh-live-meeting#readme",
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node --test test/*.test.mjs"

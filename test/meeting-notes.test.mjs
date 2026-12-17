@@ -248,7 +248,7 @@ test('Built client bundle loads cleanly under window.__ModuleLoader__ and regist
     window: {
       __ModuleLoader__: {
         load(entry) {
-          assert.equal(entry.id, 'dsh-meeting-notes')
+          assert.equal(entry.id, 'dsh-live-meeting')
           loadedModule = entry.factory((mod) => {
             if (mod === 'react') {
               return {

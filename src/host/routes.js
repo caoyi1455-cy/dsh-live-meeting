@@ -140,7 +140,7 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       path: `${API_PREFIX}/health`,
       handler: (req, res) => {
         if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'Method not allowed' })
-        sendJson(res, 200, { ok: true, plugin: 'dsh-meeting-notes', version: '0.1.0' })
+        sendJson(res, 200, { ok: true, plugin: 'dsh-live-meeting', version: '0.1.0' })
       },
     },
 

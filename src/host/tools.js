@@ -17,7 +17,7 @@ export const MEETING_TOOL_NAMES = [
 ]
 
 export const MEETING_TOOLS_GUIDANCE = [
-  'The user has installed the `dsh-meeting-notes` plugin (sidebar entry: "Meeting Notes" / "会议实时记录").',
+  'The user has installed the `dsh-live-meeting` plugin (sidebar entry: "Meeting Notes" / "会议实时记录").',
   'You can read and search recorded meeting transcripts, live AI summaries, manual notes, and final minutes via `meeting_notes_list`, `meeting_notes_get`, and `meeting_notes_search` whenever the user refers to a meeting or asks to follow up on meeting action items.',
 ].join(' ')
 

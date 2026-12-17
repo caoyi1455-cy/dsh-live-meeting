@@ -9,7 +9,7 @@ import { createMeetingRoutes } from './routes.js'
 import { MeetingStore } from './store.js'
 import { buildMeetingTools, MEETING_TOOLS_GUIDANCE } from './tools.js'
 
-export const name = 'dsh-meeting-notes'
+export const name = 'dsh-live-meeting'
 export const inject = ['webServer']
 
 const MOUNTED_KEY = Symbol.for('dsh-meeting-notes.host.mounted')

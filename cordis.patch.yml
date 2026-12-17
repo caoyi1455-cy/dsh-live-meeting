@@ -1,0 +1,6 @@
+# dsh-meeting-notes bundle patch: mounts the dual-face real-time meeting notes
+# plugin into any DeepSeek Harness profile (desktop or web) without changing
+# DSH core source files.
+- insert:
+    - id: meeting-notes
+      name: dsh-meeting-notes

@@ -62,6 +62,101 @@ export function resolveDefaultModel(ctx) {
 }
 
 /**
+ * Parse a qualified `provider/model` route string.
+ * @param {string | undefined | null} route
+ * @returns {{ provider: string, model: string } | null}
+ */
+export function parseModelRoute(route) {
+  const raw = typeof route === 'string' ? route.trim() : ''
+  if (!raw) return null
+  const slash = raw.indexOf('/')
+  if (slash <= 0 || slash === raw.length - 1) return null
+  const provider = raw.slice(0, slash).trim()
+  const model = raw.slice(slash + 1).trim()
+  if (!provider || !model) return null
+  return { provider, model }
+}
+
+/**
+ * Resolve the effective model: explicit user selection if set, otherwise DSH's
+ * system default chat model.
+ */
+export function resolveEffectiveModel(ctx, preferredRoute) {
+  const explicit = parseModelRoute(preferredRoute)
+  if (explicit) return explicit
+  return resolveDefaultModel(ctx)
+}
+
+/**
+ * Dynamically list all providers and models registered in DSH's `ctx.llm`.
+ * @returns {Promise<Array<{ providerId: string, providerName: string, models: Array<{ route: string, id: string, name: string }> }>>}
+ */
+export async function listAvailableModels(ctx) {
+  const llm = resolveLlmRuntime(ctx)
+  const groups = []
+  const seenRoutes = new Set()
+
+  if (llm && typeof llm.listProviders === 'function') {
+    let providers = []
+    try {
+      providers = llm.listProviders() || []
+    } catch {
+      providers = []
+    }
+    const resolved = await Promise.all(
+      providers.map(async (p) => {
+        const providerId = String(p?.id || '').trim()
+        if (!providerId) return null
+        const providerName = String(p?.name || providerId).trim()
+        let rawModels = []
+        if (typeof llm.listModels === 'function') {
+          try {
+            const list = await Promise.race([
+              Promise.resolve(llm.listModels(providerId)),
+              new Promise((r) => setTimeout(() => r([]), 4000)),
+            ])
+            if (Array.isArray(list)) rawModels = list
+          } catch {
+            rawModels = []
+          }
+        }
+        const models = []
+        for (const m of rawModels) {
+          const mid = String(m?.id || '').trim()
+          if (!mid) continue
+          const route = `${providerId}/${mid}`
+          if (seenRoutes.has(route)) continue
+          seenRoutes.add(route)
+          models.push({
+            route,
+            id: mid,
+            name: String(m?.name || mid).trim(),
+          })
+        }
+        return models.length > 0 ? { providerId, providerName, models } : null
+      }),
+    )
+    for (const g of resolved) {
+      if (g) groups.push(g)
+    }
+  }
+
+  // Ensure the system default model is always represented if configured
+  const def = resolveDefaultModel(ctx)
+  if (def) {
+    const defRoute = `${def.provider}/${def.model}`
+    if (!seenRoutes.has(defRoute)) {
+      const existing = groups.find((g) => g.providerId === def.provider)
+      const entry = { route: defRoute, id: def.model, name: def.model }
+      if (existing) existing.models.unshift(entry)
+      else groups.unshift({ providerId: def.provider, providerName: def.provider, models: [entry] })
+    }
+  }
+
+  return groups
+}
+
+/**
  * Build a DSH-compatible frozen user message object without hard runtime SDK imports.
  */
 function buildUserMessage(text) {
@@ -77,10 +172,10 @@ function buildUserMessage(text) {
  * Dispatch one one-shot completion through DSH's registration-bound `prepareCall`
  * path (matching the official agent loop so third-party routing/retry hooks work).
  */
-async function streamDefaultModel(ctx, { system, userText, temperature = 0.2, timeoutMs = DEFAULT_TIMEOUT_MS }, signal) {
+async function streamModel(ctx, { system, userText, modelRoute, temperature = 0.2, timeoutMs = DEFAULT_TIMEOUT_MS }, signal) {
   const llm = resolveLlmRuntime(ctx)
   if (!llm) throw new Error('DSH LLM service is not available')
-  const selection = resolveDefaultModel(ctx)
+  const selection = resolveEffectiveModel(ctx, modelRoute)
   if (!selection) throw new Error('No default chat model is configured in DeepSeek Harness settings')
 
   const callConfig = {
@@ -231,15 +326,17 @@ const LIVE_SUMMARY_SYSTEM = [
 /**
  * Generate or refresh the live rolling structured summary for a meeting.
  */
-export async function generateLiveSummary(ctx, meeting, signal) {
+export async function generateLiveSummary(ctx, meeting, options = {}, signal) {
+  const actualSignal = options instanceof AbortSignal ? options : signal
+  const modelRoute = options instanceof AbortSignal ? undefined : options?.modelRoute
   if (!Array.isArray(meeting.segments) || meeting.segments.length === 0) {
     throw new Error('No transcript segments yet to summarize')
   }
   const userText = buildMeetingContextText(meeting)
-  const { text, modelLabel } = await streamDefaultModel(
+  const { text, modelLabel } = await streamModel(
     ctx,
-    { system: LIVE_SUMMARY_SYSTEM, userText, temperature: 0.2, timeoutMs: 60_000 },
-    signal,
+    { system: LIVE_SUMMARY_SYSTEM, userText, modelRoute, temperature: 0.2, timeoutMs: 60_000 },
+    actualSignal,
   )
   const summary = parseSummaryJson(text)
   return { summary, modelLabel }
@@ -256,7 +353,9 @@ const ASK_MEETING_SYSTEM = [
 /**
  * Answer an in-meeting or post-meeting question grounded in the transcript.
  */
-export async function askAboutMeeting(ctx, meeting, question, signal) {
+export async function askAboutMeeting(ctx, meeting, question, options = {}, signal) {
+  const actualSignal = options instanceof AbortSignal ? options : signal
+  const modelRoute = options instanceof AbortSignal ? undefined : options?.modelRoute
   const cleanQ = String(question || '').trim()
   if (!cleanQ) throw new Error('Question cannot be empty')
   const context = buildMeetingContextText(meeting)
@@ -264,10 +363,10 @@ export async function askAboutMeeting(ctx, meeting, question, signal) {
     ? '\n[Previous Q&A]\n' + meeting.qa.slice(-4).map((q) => `Q: ${q.question}\nA: ${q.answer}`).join('\n\n')
     : ''
   const userText = `${context}${recentQa}\n\n[User Question]\n${cleanQ}`
-  const { text, modelLabel } = await streamDefaultModel(
+  const { text, modelLabel } = await streamModel(
     ctx,
-    { system: ASK_MEETING_SYSTEM, userText, temperature: 0.2, timeoutMs: 60_000 },
-    signal,
+    { system: ASK_MEETING_SYSTEM, userText, modelRoute, temperature: 0.2, timeoutMs: 60_000 },
+    actualSignal,
   )
   return { answer: text, modelLabel }
 }
@@ -290,15 +389,17 @@ const FINAL_MINUTES_SYSTEM = [
 /**
  * Generate full polished Markdown meeting minutes at or after meeting end.
  */
-export async function generateFinalMinutes(ctx, meeting, signal) {
+export async function generateFinalMinutes(ctx, meeting, options = {}, signal) {
+  const actualSignal = options instanceof AbortSignal ? options : signal
+  const modelRoute = options instanceof AbortSignal ? undefined : options?.modelRoute
   if ((!meeting.segments || meeting.segments.length === 0) && (!meeting.notes || meeting.notes.length === 0)) {
     throw new Error('No transcript or notes available to generate minutes')
   }
   const userText = buildMeetingContextText(meeting, 64_000)
-  const { text, modelLabel } = await streamDefaultModel(
+  const { text, modelLabel } = await streamModel(
     ctx,
-    { system: FINAL_MINUTES_SYSTEM, userText, temperature: 0.2, timeoutMs: 90_000 },
-    signal,
+    { system: FINAL_MINUTES_SYSTEM, userText, modelRoute, temperature: 0.2, timeoutMs: 90_000 },
+    actualSignal,
   )
   return { minutes: text, modelLabel }
 }

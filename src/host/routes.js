@@ -4,7 +4,14 @@
 import { writeFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { isTrustedRequest } from './auth.js'
-import { askAboutMeeting, generateFinalMinutes, generateLiveSummary, resolveDefaultModel } from './llm.js'
+import {
+  askAboutMeeting,
+  generateFinalMinutes,
+  generateLiveSummary,
+  listAvailableModels,
+  resolveDefaultModel,
+  resolveEffectiveModel,
+} from './llm.js'
 import { getSttStatus, prepareSttProvider, transcribeAudioChunk } from './stt.js'
 import { applyGlossary, parseGlossaryRules } from '../shared/glossary.js'
 import { renderMeetingMarkdown, renderMeetingSrt } from '../shared/format.js'
@@ -82,7 +89,7 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
     const lastTs = meeting.summaryUpdatedAt ? Date.parse(meeting.summaryUpdatedAt) : 0
     const elapsedSec = lastTs > 0 ? (Date.now() - lastTs) / 1000 : Infinity
     if (lastTs > 0 && elapsedSec < settings.autoSummaryIntervalSec) return
-    if (!resolveDefaultModel(ctx)) return
+    if (!resolveEffectiveModel(ctx, settings.model)) return
 
     summaryInFlight.add(meeting.id)
     store.emit({ type: 'summary-started', meetingId: meeting.id })
@@ -90,7 +97,7 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       try {
         const latest = store.getMeeting(meeting.id)
         if (!latest || latest.segments.length === 0) return
-        const { summary, modelLabel } = await generateLiveSummary(ctx, latest)
+        const { summary, modelLabel } = await generateLiveSummary(ctx, latest, { modelRoute: settings.model })
         const refreshed = store.getMeeting(meeting.id)
         if (!refreshed) return
         refreshed.summary = summary
@@ -136,15 +143,28 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       },
     },
 
-    route('/bootstrap', (req, res) => {
+    route('/bootstrap', async (req, res) => {
       if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'Method not allowed' })
       const defaultModel = resolveDefaultModel(ctx)
+      const models = await listAvailableModels(ctx)
       sendJson(res, 200, {
         ok: true,
         meetings: store.listMeetings(),
         settings: store.getSettings(),
         stt: getSttStatus(ctx),
         defaultModel: defaultModel ? `${defaultModel.provider}/${defaultModel.model}` : null,
+        models,
+      })
+    }),
+
+    route('/models', async (req, res) => {
+      if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'Method not allowed' })
+      const defaultModel = resolveDefaultModel(ctx)
+      const models = await listAvailableModels(ctx)
+      sendJson(res, 200, {
+        ok: true,
+        defaultModel: defaultModel ? `${defaultModel.provider}/${defaultModel.model}` : null,
+        models,
       })
     }),
 
@@ -338,7 +358,8 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       summaryInFlight.add(meeting.id)
       store.emit({ type: 'summary-started', meetingId: meeting.id })
       try {
-        const { summary, modelLabel } = await generateLiveSummary(ctx, meeting, requestAbortSignal(req))
+        const modelRoute = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : store.getSettings().model
+        const { summary, modelLabel } = await generateLiveSummary(ctx, meeting, { modelRoute }, requestAbortSignal(req))
         const latest = store.getMeeting(meeting.id)
         if (!latest) return sendJson(res, 404, { ok: false, error: 'Meeting not found' })
         latest.summary = summary
@@ -357,7 +378,8 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       const body = await readJsonBody(req)
       const meeting = store.getMeeting(body.meetingId)
       if (!meeting) return sendJson(res, 404, { ok: false, error: 'Meeting not found' })
-      const { minutes, modelLabel } = await generateFinalMinutes(ctx, meeting, requestAbortSignal(req))
+      const modelRoute = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : store.getSettings().model
+      const { minutes, modelLabel } = await generateFinalMinutes(ctx, meeting, { modelRoute }, requestAbortSignal(req))
       const latest = store.getMeeting(meeting.id)
       if (!latest) return sendJson(res, 404, { ok: false, error: 'Meeting not found' })
       latest.finalMinutes = minutes
@@ -372,7 +394,8 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       const body = await readJsonBody(req)
       const meeting = store.getMeeting(body.meetingId)
       if (!meeting) return sendJson(res, 404, { ok: false, error: 'Meeting not found' })
-      const { answer, modelLabel } = await askAboutMeeting(ctx, meeting, body.question, requestAbortSignal(req))
+      const modelRoute = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : store.getSettings().model
+      const { answer, modelLabel } = await askAboutMeeting(ctx, meeting, body.question, { modelRoute }, requestAbortSignal(req))
       const { meeting: updated, entry } = store.appendQa(meeting.id, {
         question: body.question,
         answer,

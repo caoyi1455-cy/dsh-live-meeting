@@ -11,7 +11,7 @@ import { formatElapsed, formatSrtTime, renderMeetingMarkdown, renderMeetingSrt }
 import { encodeWav16k, resampleTo16k } from '../src/client/audio.js'
 import { MeetingStore } from '../src/host/store.js'
 import { isMeaningfulTranscript, transcribeAudioChunk, validateCanonicalWave } from '../src/host/stt.js'
-import { askAboutMeeting, generateFinalMinutes, generateLiveSummary, parseSummaryJson } from '../src/host/llm.js'
+import { askAboutMeeting, generateFinalMinutes, generateLiveSummary, listAvailableModels, parseSummaryJson } from '../src/host/llm.js'
 import { createMeetingRoutes } from '../src/host/routes.js'
 import { buildMeetingTools } from '../src/host/tools.js'
 
@@ -108,6 +108,13 @@ test('STT + system-default LLM bridge works without hardcoded model routes', asy
       }
       if (name === 'llm') {
         return {
+          listProviders: () => [
+            { id: 'system-provider', name: 'System Provider' },
+            { id: 'alt-provider', name: 'Alt Provider' },
+          ],
+          listModels: async (pid) => (pid === 'alt-provider'
+            ? [{ provider: 'alt-provider', id: 'fast-model', name: 'Fast Model' }]
+            : [{ provider: 'system-provider', id: 'system-chat', name: 'System Chat' }]),
           prepareCall: async (cfg) => ({
             config: cfg,
             stream: async ({ system }) => {
@@ -140,10 +147,17 @@ test('STT + system-default LLM bridge works without hardcoded model routes', asy
     qa: [],
   }
 
+  const available = await listAvailableModels(mockCtx)
+  assert.equal(available.length, 2)
+  assert.equal(available[1].models[0].route, 'alt-provider/fast-model')
+
   const sumRes = await generateLiveSummary(mockCtx, meeting)
   assert.equal(sumRes.modelLabel, 'system-provider/system-chat')
   assert.equal(sumRes.summary.overview, '讨论了可研报告进度')
   assert.equal(sumRes.summary.actionItems[0].owner, '张三')
+
+  const altSumRes = await generateLiveSummary(mockCtx, meeting, { modelRoute: 'alt-provider/fast-model' })
+  assert.equal(altSumRes.modelLabel, 'alt-provider/fast-model')
 
   const qaRes = await askAboutMeeting(mockCtx, meeting, '刚才讨论了什么？')
   assert.match(qaRes.answer, /可研报告/)

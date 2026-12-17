@@ -100,6 +100,7 @@ export class MeetingStore {
       autoSummaryMinNewSegments: 4,
       saveAudio: true,
       language: 'auto',
+      model: '',
     }
     if (!existsSync(this.settingsPath)) return defaults
     try {
@@ -126,6 +127,7 @@ export class MeetingStore {
         : {}),
       ...(typeof patch.saveAudio === 'boolean' ? { saveAudio: patch.saveAudio } : {}),
       ...(typeof patch.language === 'string' && patch.language.trim() ? { language: patch.language.trim() } : {}),
+      ...(typeof patch.model === 'string' ? { model: patch.model.trim() } : {}),
     }
     atomicWriteJson(this.settingsPath, next)
     this.emit({ type: 'settings-updated', settings: next })

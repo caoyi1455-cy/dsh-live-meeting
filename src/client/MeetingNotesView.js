@@ -58,9 +58,12 @@ export function MeetingNotesView() {
     autoSummaryMinNewSegments: 4,
     saveAudio: true,
     language: 'auto',
+    model: '',
   })
   const [stt, setStt] = useState({ available: false, providers: [], selection: null })
   const [defaultModel, setDefaultModel] = useState(null)
+  const [modelGroups, setModelGroups] = useState([])
+  const [selectedModel, setSelectedModel] = useState('')
 
   // Controls
   const [mics, setMics] = useState([])
@@ -145,7 +148,9 @@ export function MeetingNotesView() {
       setSettingsDraft(data.settings || {})
       setStt(data.stt || { available: false, providers: [], selection: null })
       setDefaultModel(data.defaultModel || null)
+      setModelGroups(Array.isArray(data.models) ? data.models : [])
       if (data.settings?.language) setSelectedLang(data.settings.language)
+      if (typeof data.settings?.model === 'string') setSelectedModel(data.settings.model)
 
       const targetId = liveSession.meetingId || activeIdRef.current || (data.meetings && data.meetings[0]?.id)
       if (targetId) {
@@ -198,6 +203,7 @@ export function MeetingNotesView() {
           setMeetings(d.meetings || [])
           if (d.stt) setStt(d.stt)
           if (d.defaultModel !== undefined) setDefaultModel(d.defaultModel)
+          if (Array.isArray(d.models)) setModelGroups(d.models)
         }).catch(() => {})
       }
     })
@@ -425,11 +431,24 @@ export function MeetingNotesView() {
     }
   }
 
+  const handleSelectModel = async (nextModel) => {
+    setSelectedModel(nextModel)
+    try {
+      const res = await meetingApi.updateSettings({ model: nextModel })
+      if (res.settings) {
+        setSettings(res.settings)
+        setSettingsDraft(res.settings)
+      }
+    } catch (err) {
+      showBanner('error', err.message || String(err))
+    }
+  }
+
   const handleRefreshSummary = async () => {
     if (!activeMeeting || summaryBusy) return
     setSummaryBusy(true)
     try {
-      const res = await meetingApi.refreshSummary(activeMeeting.id)
+      const res = await meetingApi.refreshSummary(activeMeeting.id, selectedModel)
       setActiveMeeting(res.meeting)
       setSummaryView('live')
     } catch (err) {
@@ -443,7 +462,7 @@ export function MeetingNotesView() {
     if (!activeMeeting || minutesBusy) return
     setMinutesBusy(true)
     try {
-      const res = await meetingApi.generateMinutes(activeMeeting.id)
+      const res = await meetingApi.generateMinutes(activeMeeting.id, selectedModel)
       setActiveMeeting(res.meeting)
       setSummaryView('minutes')
     } catch (err) {
@@ -478,7 +497,7 @@ export function MeetingNotesView() {
     setAskBusy(true)
     if (typeof presetQuestion !== 'string') setAskDraft('')
     try {
-      const res = await meetingApi.askMeeting(activeMeeting.id, q)
+      const res = await meetingApi.askMeeting(activeMeeting.id, q, selectedModel)
       setActiveMeeting(res.meeting)
     } catch (err) {
       showBanner('error', err.message || String(err))
@@ -757,11 +776,29 @@ export function MeetingNotesView() {
         h('option', { value: 'en' }, t('controls.langEn')),
       ),
 
-      h('span', {
-        className: 'dmn-badge',
-        style: { marginLeft: 'auto' },
-        title: defaultModel || t('controls.noModel'),
-      }, `${t('controls.modelBadge')}: ${defaultModel || t('controls.noModel')}`),
+      h('select', {
+        className: 'dmn-select',
+        style: { marginLeft: 'auto', maxWidth: '280px' },
+        title: `${t('controls.modelBadge')}: ${selectedModel || defaultModel || t('controls.noModel')}`,
+        value: selectedModel,
+        onChange: (e) => void handleSelectModel(e.target.value),
+      },
+        h('option', { value: '' },
+          `${t('controls.modelBadge')}: ${t('controls.modelFollowSystem')}${defaultModel ? ` (${defaultModel})` : ''}`,
+        ),
+        modelGroups.map((group) =>
+          h('optgroup', { key: group.providerId, label: group.providerName },
+            group.models.map((m) =>
+              h('option', { key: m.route, value: m.route },
+                m.name !== m.id ? `${m.name} (${m.id})` : m.route,
+              ),
+            ),
+          ),
+        ),
+        selectedModel && !modelGroups.some((g) => g.models.some((m) => m.route === selectedModel))
+          ? h('option', { value: selectedModel }, selectedModel)
+          : null,
+      ),
     ),
   )
 

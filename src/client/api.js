@@ -60,14 +60,14 @@ export const meetingApi = {
   prepareStt(providerId) {
     return requestJson('/stt/prepare', { method: 'POST', body: JSON.stringify({ providerId }) })
   },
-  refreshSummary(meetingId) {
-    return requestJson('/summary', { method: 'POST', body: JSON.stringify({ meetingId }) })
+  refreshSummary(meetingId, model) {
+    return requestJson('/summary', { method: 'POST', body: JSON.stringify({ meetingId, ...(model ? { model } : {}) }) })
   },
-  generateMinutes(meetingId) {
-    return requestJson('/minutes', { method: 'POST', body: JSON.stringify({ meetingId }) })
+  generateMinutes(meetingId, model) {
+    return requestJson('/minutes', { method: 'POST', body: JSON.stringify({ meetingId, ...(model ? { model } : {}) }) })
   },
-  askMeeting(meetingId, question) {
-    return requestJson('/ask', { method: 'POST', body: JSON.stringify({ meetingId, question }) })
+  askMeeting(meetingId, question, model) {
+    return requestJson('/ask', { method: 'POST', body: JSON.stringify({ meetingId, question, ...(model ? { model } : {}) }) })
   },
   updateSettings(patch) {
     return requestJson('/settings', { method: 'POST', body: JSON.stringify(patch) })

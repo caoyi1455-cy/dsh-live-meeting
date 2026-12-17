@@ -31,20 +31,19 @@
 
 ## 安装方式
 
-### 在应用内一键安装（推荐，桌面端 / Web 端通用）
+### 通过 GitHub Release 预构建包安装（推荐，免构建）
 
-打开 **插件 → 添加插件**，输入 `dsh-live-meeting`，点击 **安装**，重启 DeepSeek Harness 后在左侧边栏点击「**会议记录**」即可使用。
-
-### 命令行安装（`dsh web`）
-
-```bash
-dsh plugin --profile web add dsh-live-meeting
-```
-
-### 从 GitHub Release 预构建包安装
-
+**命令行（`dsh web`）**：
 ```bash
 dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.1.0/dsh-live-meeting-0.1.0.tgz
+```
+
+**DSH 桌面端**：打开 **插件 → 添加插件**（或在 `dshmarket` 插件市场中搜索安装），粘贴上方 `.tgz` 预构建包地址，点击 **安装** 并重启 DeepSeek Harness，随后在左侧边栏点击「**会议记录**」即可使用。
+
+### 从 GitHub 仓库直接安装
+
+```bash
+dsh plugin --profile web add github:caoyi1455-cy/dsh-live-meeting
 ```
 
 ## 本地数据存放

@@ -31,23 +31,18 @@ A real-time AI meeting recorder and notes plugin for **DeepSeek Harness** (Deskt
 
 ## Installation
 
-### In DeepSeek Harness Desktop / Web UI (Recommended)
+### Via Prebuilt GitHub Release Tarball (Recommended, No Build Scripts)
 
-Open **Plugins → Add plugin**, enter `dsh-live-meeting`, click **Install**, and restart DeepSeek Harness.
-
-### Via CLI (`dsh web`)
-
+For **DSH Web / CLI**:
 ```bash
-dsh plugin --profile web add dsh-live-meeting
+dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.1.0/dsh-live-meeting-0.1.0.tgz
 ```
 
-### Via GitHub Release Tarball or Source
+For **DSH Desktop**: open **Plugins → Add plugin** (or install via `dshmarket` once listed), paste the release tarball URL above, click **Install**, and restart DeepSeek Harness.
+
+### Via GitHub Repository Directly
 
 ```bash
-# Prebuilt tarball (no build scripts needed)
-dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.1.0/dsh-live-meeting-0.1.0.tgz
-
-# Or directly from GitHub
 dsh plugin --profile web add github:caoyi1455-cy/dsh-live-meeting
 ```
 

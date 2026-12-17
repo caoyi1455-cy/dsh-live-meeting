@@ -1,5 +1,8 @@
 /**
  * Agent tools exposing recorded meeting notes to any DeepSeek Harness chat session.
+ *
+ * Uses strict JSON Schema (`type: 'object'`) required by DSH 0.3's
+ * `assertToolDefinition` and `assertSupportedJsonSchema`.
  */
 import { formatElapsed, renderMeetingMarkdown } from '../shared/format.js'
 
@@ -27,9 +30,13 @@ export function buildMeetingTools(store) {
       name: 'meeting_notes_list',
       description: 'List recorded meetings from the Meeting Notes plugin (newest first), including title, duration, segment count, and summary status.',
       parameters: {
-        limit: { type: 'number', required: false, description: 'Maximum meetings to return (default 20, max 100).' },
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: 'Maximum meetings to return (default 20, max 100).' },
+        },
+        additionalProperties: false,
       },
-      output: { schema: { type: 'json' }, render: renderJson },
+      output: { schema: { type: 'object' }, render: renderJson },
       async execute(args) {
         const limit = Math.min(100, Math.max(1, Number(args?.limit) || 20))
         const meetings = store.listMeetings().slice(0, limit).map((m) => ({
@@ -43,11 +50,16 @@ export function buildMeetingTools(store) {
       name: 'meeting_notes_get',
       description: 'Read a recorded meeting by id, returning its structured AI summary, final minutes, manual notes, and optionally the full timestamped transcript.',
       parameters: {
-        meetingId: { type: 'string', required: true, description: 'Meeting id from meeting_notes_list or meeting_notes_search.' },
-        format: { type: 'string', required: false, description: 'Output format: "json" (default) or "markdown".' },
-        includeTranscript: { type: 'boolean', required: false, description: 'Include full transcript segments in json mode (default true).' },
+        type: 'object',
+        properties: {
+          meetingId: { type: 'string', description: 'Meeting id from meeting_notes_list or meeting_notes_search.' },
+          format: { type: 'string', enum: ['json', 'markdown'], description: 'Output format: "json" (default) or "markdown".' },
+          includeTranscript: { type: 'boolean', description: 'Include full transcript segments in json mode (default true).' },
+        },
+        required: ['meetingId'],
+        additionalProperties: false,
       },
-      output: { schema: { type: 'json' }, render: renderJson },
+      output: { schema: { type: 'object' }, render: renderJson },
       async execute(args) {
         const meeting = store.getMeeting(String(args?.meetingId || ''))
         if (!meeting) return { ok: false, error: 'Meeting not found' }
@@ -86,10 +98,15 @@ export function buildMeetingTools(store) {
       name: 'meeting_notes_search',
       description: 'Full-text search across all recorded meetings (titles, transcripts, manual notes, and AI summaries).',
       parameters: {
-        query: { type: 'string', required: true, description: 'Keyword or phrase to search for.' },
-        limit: { type: 'number', required: false, description: 'Maximum matching meetings (default 10).' },
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Keyword or phrase to search for.' },
+          limit: { type: 'number', description: 'Maximum matching meetings (default 10).' },
+        },
+        required: ['query'],
+        additionalProperties: false,
       },
-      output: { schema: { type: 'json' }, render: renderJson },
+      output: { schema: { type: 'object' }, render: renderJson },
       async execute(args) {
         const query = String(args?.query || '').trim()
         if (!query) return { ok: false, error: 'Query cannot be empty' }

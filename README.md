@@ -2,12 +2,13 @@
 
 English | [简体中文](README.zh.md)
 
+[![npm](https://img.shields.io/npm/v/dsh-live-meeting)](https://www.npmjs.com/package/dsh-live-meeting)
 [![awesome · DSH plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com/p/caoyi1455-cy/dsh-live-meeting/)
 [![release](https://img.shields.io/github/v/release/caoyi1455-cy/dsh-live-meeting)](https://github.com/caoyi1455-cy/dsh-live-meeting/releases/tag/v0.1.0)
 [![license](https://img.shields.io/github/license/caoyi1455-cy/dsh-live-meeting)](LICENSE)
 
 <p align="center">
-  <img src="assets/preview-en.png" width="100%" alt="dsh-live-meeting live meeting notes UI preview (mock demo data)">
+  <img src="https://raw.githubusercontent.com/caoyi1455-cy/dsh-live-meeting/main/assets/preview-en.png" width="100%" alt="dsh-live-meeting live meeting notes UI preview (mock demo data)">
 </p>
 
 A real-time AI meeting recorder and notes plugin for **DeepSeek Harness** (Desktop & Web) — inspired by modern live meeting assistants, with all transcripts, notes, and optional audio stored **100% locally** on your machine.
@@ -40,8 +41,14 @@ A real-time AI meeting recorder and notes plugin for **DeepSeek Harness** (Deskt
 
 1. **Prerequisites**: DeepSeek Harness `>= 0.2.2-rc.3` (tested on `0.3.0-rc.3`), DSH voice input bundle enabled (`@deepseek-ai/dsh-experimental-voice-input-bundle`), and at least one chat model configured.
 2. **Install**:
-   - **Recommended (`dshmarket`)**: Open **Plugins → Plugin Market**, search **`dsh-live-meeting`**, and click **Install**.
-   - **Direct CLI (`dsh web`)** — prebuilt tarball, no build scripts needed:
+   - **Recommended (`dshmarket` or Built-in Plugins UI)**: Open **Plugins → Add plugin** (or **Plugin Market**), enter **`dsh-live-meeting`** (use **`dsh-live-meeting@0.1.0`** if installing within 24 hours of a new npm release), and click **Install**.
+   - **Direct CLI via npm (`dsh web`)**:
+     ```bash
+     dsh plugin --profile web add dsh-live-meeting
+     # Within 24h of a fresh release, pin the version explicitly:
+     # dsh plugin --profile web add dsh-live-meeting@0.1.0
+     ```
+   - **Direct CLI via prebuilt GitHub Release tarball** (no build scripts needed):
      ```bash
      dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.1.0/dsh-live-meeting-0.1.0.tgz
      ```

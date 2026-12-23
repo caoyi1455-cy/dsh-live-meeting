@@ -2,12 +2,13 @@
 
 [English](README.md) | 简体中文
 
+[![npm](https://img.shields.io/npm/v/dsh-live-meeting)](https://www.npmjs.com/package/dsh-live-meeting)
 [![awesome · DSH plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com/p/caoyi1455-cy/dsh-live-meeting/)
 [![release](https://img.shields.io/github/v/release/caoyi1455-cy/dsh-live-meeting)](https://github.com/caoyi1455-cy/dsh-live-meeting/releases/tag/v0.1.0)
 [![license](https://img.shields.io/github/license/caoyi1455-cy/dsh-live-meeting)](LICENSE)
 
 <p align="center">
-  <img src="assets/preview-zh.png" width="100%" alt="dsh-live-meeting 会议实时记录界面示意图（示例数据）">
+  <img src="https://raw.githubusercontent.com/caoyi1455-cy/dsh-live-meeting/main/assets/preview-zh.png" width="100%" alt="dsh-live-meeting 会议实时记录界面示意图（示例数据）">
 </p>
 
 面向 **DeepSeek Harness**（桌面端与 Web 端）的实时 AI 会议记录插件，复刻豆包会议记录核心体验，**全部逐字稿、笔记、词表与录音均仅保存在本机**。
@@ -40,8 +41,14 @@
 
 1. **前置条件**：DeepSeek Harness `>= 0.2.2-rc.3`（已在 `0.3.0-rc.3` 桌面端实测），已启用内置语音输入包（`@deepseek-ai/dsh-experimental-voice-input-bundle`），并配置好至少一个对话大模型。
 2. **安装**：
-   - **推荐方式（`dshmarket` 市场一键装）**：打开 **插件 → 插件市场**，搜索 **`dsh-live-meeting`**，点击 **安装**。
-   - **命令行（`dsh web`）**——预构建包免编译：
+   - **推荐方式（应用内 / `dshmarket` 一键装）**：打开 **插件 → 添加插件**（或 **插件市场**），输入 **`dsh-live-meeting`**（新版本发布 24 小时内尝鲜可输入 **`dsh-live-meeting@0.1.0`**），点击 **安装**。
+   - **命令行通过 npm 安装（`dsh web`）**：
+     ```bash
+     dsh plugin --profile web add dsh-live-meeting
+     # 若为 24 小时内刚发布的新版本，请指定版本号：
+     # dsh plugin --profile web add dsh-live-meeting@0.1.0
+     ```
+   - **命令行通过 GitHub Release 预构建包安装**（免编译）：
      ```bash
      dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.1.0/dsh-live-meeting-0.1.0.tgz
      ```

@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-meeting",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Real-time AI meeting recorder and notes plugin for DeepSeek Harness: live microphone transcription, rolling AI summary, temporary reference knowledge base with live auto-answered citations, reusable document packs, optional remote document parser API, model selector, AI minutes revision, and Markdown/SRT/WAV export.",
   "icon": "assets/icon-180.png",
   "type": "module",

@@ -293,3 +293,85 @@ export async function testRemoteKb(settings = {}, signal) {
     signal?.removeEventListener('abort', onAbort)
   }
 }
+
+/**
+ * 并行检索多个远程服务器知识库（Promise.allSettled），总耗时取最慢单路而非相加。
+ * 单路超时或报错不影响其余库返回；结果按轮询交错合并，确保各库 Top 命中均有展示机会。
+ */
+export async function searchMultipleRemoteKbs(sources, queryText, opts = {}, signal) {
+  const activeSources = Array.isArray(sources)
+    ? sources.filter((s) => s && s.enabled !== false && String(s.url || '').trim())
+    : []
+  if (activeSources.length === 0) {
+    return { hits: [], errors: [], activeCount: 0 }
+  }
+
+  const settled = await Promise.allSettled(
+    activeSources.map(async (src, idx) => {
+      const sourceId = String(src.id || `rkb_${idx + 1}`).trim()
+      const sourceName = String(src.name || `远程库 ${idx + 1}`).trim()
+      const singleSettings = {
+        remoteKbUrl: src.url,
+        remoteKbApiKey: src.apiKey || '',
+        remoteKbAuthHeader: src.authHeader || 'Authorization',
+        remoteKbMode: src.mode || opts.mode || 'hybrid',
+        remoteKbTopK: src.topK || opts.topK || 5,
+      }
+      const list = await searchRemoteKb(
+        singleSettings,
+        queryText,
+        {
+          topK: singleSettings.remoteKbTopK,
+          mode: singleSettings.remoteKbMode,
+          timeoutMs: opts.timeoutMs ?? REMOTE_KB_TIMEOUT_MS,
+        },
+        signal,
+      )
+      return {
+        sourceId,
+        sourceName,
+        hits: list.map((h) => ({ ...h, sourceId, sourceName })),
+      }
+    }),
+  )
+
+  const buckets = []
+  const errors = []
+  for (let i = 0; i < settled.length; i++) {
+    const res = settled[i]
+    const src = activeSources[i]
+    const sourceId = String(src.id || `rkb_${i + 1}`).trim()
+    const sourceName = String(src.name || `远程库 ${i + 1}`).trim()
+    if (res.status === 'fulfilled') {
+      if (res.value.hits.length > 0) buckets.push(res.value.hits)
+    } else {
+      errors.push({
+        sourceId,
+        sourceName,
+        error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+      })
+    }
+  }
+
+  // 轮询交错合并（Round-Robin Interleave），避免单个返回条数多的库挤占其他库的高分结果
+  const maxTotal = Math.min(
+    15,
+    Math.max(Number(opts.maxTotal) || 0, Math.max(6, activeSources.length * 3)),
+  )
+  const merged = []
+  let round = 0
+  let added = true
+  while (added && merged.length < maxTotal) {
+    added = false
+    for (const bucket of buckets) {
+      if (round < bucket.length) {
+        merged.push(bucket[round])
+        added = true
+        if (merged.length >= maxTotal) break
+      }
+    }
+    round += 1
+  }
+
+  return { hits: merged, errors, activeCount: activeSources.length }
+}

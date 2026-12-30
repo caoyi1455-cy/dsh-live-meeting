@@ -267,11 +267,30 @@ export class LiveMicRecorder {
     if (!this.running || this.paused) return
     this.flushCurrentSpeech()
     this.paused = true
+    if (this.stream) {
+      for (const track of this.stream.getAudioTracks()) {
+        try { track.enabled = false } catch {}
+      }
+    }
+    if (this.audioCtx && typeof this.audioCtx.suspend === 'function' && this.audioCtx.state === 'running') {
+      try { void this.audioCtx.suspend().catch(() => {}) } catch {}
+    }
     if (typeof this.onLevel === 'function') this.onLevel(0, this.currentElapsedMs())
   }
 
-  resume() {
+  async resume() {
     if (!this.running || !this.paused) return
+    const tracks = this.stream ? this.stream.getAudioTracks() : []
+    const hasLiveTrack = tracks.some((t) => t && t.readyState === 'live')
+    if (!hasLiveTrack) {
+      throw new Error('MIC_STREAM_ENDED')
+    }
+    for (const track of tracks) {
+      try { track.enabled = true } catch {}
+    }
+    if (this.audioCtx && typeof this.audioCtx.resume === 'function' && this.audioCtx.state === 'suspended') {
+      await this.audioCtx.resume()
+    }
     this.paused = false
   }
 

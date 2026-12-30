@@ -40,6 +40,40 @@ function safeId(id) {
   return id
 }
 
+function maskSecret(raw) {
+  const key = typeof raw === 'string' ? raw : ''
+  const hasKey = key.length > 0
+  const hint = hasKey
+    ? (key.length > 8 ? `****${key.slice(-4)}` : '已配置')
+    : ''
+  return { hasKey, hint }
+}
+
+const VALID_WEB_PROVIDERS = ['auto', 'llm_only', 'bocha', 'tavily', 'serper', 'searxng', 'custom', 'builtin_open']
+const MAX_REMOTE_KB_SOURCES = 6
+
+function normalizeRemoteKbSource(item, idx, fallbackKey = '') {
+  const src = item && typeof item === 'object' ? item : {}
+  const rawId = String(src.id || '').trim()
+  const id = /^[a-zA-Z0-9_-]{3,48}$/.test(rawId)
+    ? rawId
+    : `rkb_${Date.now().toString(36)}_${idx + 1}`
+  const name = String(src.name || '').trim().slice(0, 48) || `远程知识库 ${idx + 1}`
+  const enabled = src.enabled !== false
+  const url = String(src.url || '').trim()
+  let apiKey = fallbackKey || ''
+  if (src.clearApiKey === true) {
+    apiKey = ''
+  } else if (typeof src.apiKey === 'string' && src.apiKey.trim()) {
+    apiKey = src.apiKey.trim()
+  }
+  const authHeader = String(src.authHeader || 'Authorization').trim() || 'Authorization'
+  const rawMode = String(src.mode || 'hybrid').trim().toLowerCase()
+  const mode = ['hybrid', 'vector', 'keyword'].includes(rawMode) ? rawMode : 'hybrid'
+  const topK = Math.min(15, Math.max(1, Math.round(Number(src.topK) || 5)))
+  return { id, name, enabled, url, apiKey, authHeader, mode, topK }
+}
+
 /**
  * Build a 44-byte canonical 16kHz mono PCM16 WAV header for raw PCM byte length.
  * @param {number} pcmBytes
@@ -109,6 +143,8 @@ export class MeetingStore {
       model: '',
       autoKbAssist: true,
       kbAssistCooldownSec: 2,
+      kbAssistSensitivity: 'proactive',
+      remoteKbSources: [],
       remoteKbEnabled: false,
       remoteKbUrl: '',
       remoteKbApiKey: '',
@@ -116,6 +152,13 @@ export class MeetingStore {
       remoteKbMode: 'hybrid',
       remoteKbTopK: 5,
       remoteKbPriority: 'merge',
+      webSearchEnabled: false,
+      webSearchProvider: 'auto',
+      webSearchUrl: '',
+      webSearchApiKey: '',
+      webSearchTopK: 4,
+      webSearchModel: '',
+      webSearchLlmFallback: true,
       remoteParserEnabled: false,
       remoteParserUrl: '',
       remoteParserApiKey: '',
@@ -126,9 +169,48 @@ export class MeetingStore {
     if (!existsSync(this.settingsPath)) return defaults
     try {
       const parsed = JSON.parse(readFileSync(this.settingsPath, 'utf8'))
-      return {
+      const merged = {
         ...defaults,
         ...(typeof parsed === 'object' && parsed !== null ? parsed : {}),
+      }
+      // 自动向后迁移：若存在旧单源配置且 remoteKbSources 为空，则平滑迁入 remoteKbSources[0]
+      let sources = []
+      if (Array.isArray(merged.remoteKbSources) && merged.remoteKbSources.length > 0) {
+        sources = merged.remoteKbSources
+          .slice(0, MAX_REMOTE_KB_SOURCES)
+          .map((item, idx) => normalizeRemoteKbSource(item, idx, typeof item?.apiKey === 'string' ? item.apiKey : ''))
+      } else if (typeof merged.remoteKbUrl === 'string' && merged.remoteKbUrl.trim()) {
+        sources = [normalizeRemoteKbSource({
+          id: 'rkb_default',
+          name: '远程知识库 1',
+          enabled: Boolean(merged.remoteKbEnabled),
+          url: merged.remoteKbUrl.trim(),
+          apiKey: typeof merged.remoteKbApiKey === 'string' ? merged.remoteKbApiKey : '',
+          authHeader: merged.remoteKbAuthHeader || 'Authorization',
+          mode: merged.remoteKbMode || 'hybrid',
+          topK: merged.remoteKbTopK || 5,
+        }, 0)]
+      }
+      const first = sources[0]
+      const provider = VALID_WEB_PROVIDERS.includes(String(merged.webSearchProvider || '').toLowerCase())
+        ? String(merged.webSearchProvider).toLowerCase()
+        : 'auto'
+      return {
+        ...merged,
+        remoteKbSources: sources,
+        remoteKbEnabled: sources.some((s) => s.enabled && Boolean(s.url)),
+        remoteKbUrl: first ? first.url : (merged.remoteKbUrl || ''),
+        remoteKbApiKey: first ? first.apiKey : (merged.remoteKbApiKey || ''),
+        remoteKbAuthHeader: first ? first.authHeader : (merged.remoteKbAuthHeader || 'Authorization'),
+        remoteKbMode: first ? first.mode : (merged.remoteKbMode || 'hybrid'),
+        remoteKbTopK: first ? first.topK : (merged.remoteKbTopK || 5),
+        webSearchEnabled: Boolean(merged.webSearchEnabled),
+        webSearchProvider: provider,
+        webSearchUrl: typeof merged.webSearchUrl === 'string' ? merged.webSearchUrl.trim() : '',
+        webSearchApiKey: typeof merged.webSearchApiKey === 'string' ? merged.webSearchApiKey : '',
+        webSearchTopK: Math.min(10, Math.max(1, Math.round(Number(merged.webSearchTopK) || 4))),
+        webSearchModel: typeof merged.webSearchModel === 'string' ? merged.webSearchModel.trim() : '',
+        webSearchLlmFallback: merged.webSearchLlmFallback !== false,
       }
     } catch {
       return defaults
@@ -136,29 +218,37 @@ export class MeetingStore {
   }
 
   /**
-   * 对外返回脱敏后的设置（绝不回显 remoteParserApiKey 明文）。
+   * 对外返回脱敏后的设置（绝不回显任何 API Key 明文）。
    */
   getPublicSettings() {
     const raw = this.getSettings()
-    const key = typeof raw.remoteParserApiKey === 'string' ? raw.remoteParserApiKey : ''
-    const hasKey = key.length > 0
-    const hint = hasKey
-      ? (key.length > 8 ? `****${key.slice(-4)}` : '已配置')
-      : ''
-    const kbKey = typeof raw.remoteKbApiKey === 'string' ? raw.remoteKbApiKey : ''
-    const hasKbKey = kbKey.length > 0
-    const kbHint = hasKbKey
-      ? (kbKey.length > 8 ? `****${kbKey.slice(-4)}` : '已配置')
-      : ''
+    const parserMask = maskSecret(raw.remoteParserApiKey)
+    const kbMask = maskSecret(raw.remoteKbApiKey)
+    const webMask = maskSecret(raw.webSearchApiKey)
+    const publicSources = (Array.isArray(raw.remoteKbSources) ? raw.remoteKbSources : []).map((src) => {
+      const m = maskSecret(src.apiKey)
+      const copy = { ...src }
+      delete copy.apiKey
+      return {
+        ...copy,
+        hasKey: m.hasKey,
+        apiKeyHint: m.hint,
+      }
+    })
     const rest = { ...raw }
     delete rest.remoteParserApiKey
     delete rest.remoteKbApiKey
+    delete rest.webSearchApiKey
     return {
       ...rest,
-      remoteParserHasKey: hasKey,
-      remoteParserApiKeyHint: hint,
-      remoteKbHasKey: hasKbKey,
-      remoteKbApiKeyHint: kbHint,
+      remoteKbSources: publicSources,
+      remoteKbEnabled: publicSources.some((s) => s.enabled && Boolean(s.url)),
+      remoteParserHasKey: parserMask.hasKey,
+      remoteParserApiKeyHint: parserMask.hint,
+      remoteKbHasKey: kbMask.hasKey,
+      remoteKbApiKeyHint: kbMask.hint,
+      webSearchHasKey: webMask.hasKey,
+      webSearchApiKeyHint: webMask.hint,
     }
   }
 
@@ -170,12 +260,72 @@ export class MeetingStore {
     } else if (typeof patch.remoteParserApiKey === 'string' && patch.remoteParserApiKey.trim()) {
       nextApiKey = patch.remoteParserApiKey.trim()
     }
-    let nextKbApiKey = current.remoteKbApiKey || ''
-    if (patch.clearRemoteKbApiKey === true) {
-      nextKbApiKey = ''
-    } else if (typeof patch.remoteKbApiKey === 'string' && patch.remoteKbApiKey.trim()) {
-      nextKbApiKey = patch.remoteKbApiKey.trim()
+
+    let nextWebApiKey = current.webSearchApiKey || ''
+    if (patch.clearWebSearchApiKey === true) {
+      nextWebApiKey = ''
+    } else if (typeof patch.webSearchApiKey === 'string' && patch.webSearchApiKey.trim()) {
+      nextWebApiKey = patch.webSearchApiKey.trim()
     }
+
+    // 多源远程知识库列表更新（按 id 保留已有 Key，留空不清空，支持 clearApiKey: true）
+    const existingById = new Map((current.remoteKbSources || []).map((s) => [s.id, s]))
+    let nextSources = Array.isArray(current.remoteKbSources) ? [...current.remoteKbSources] : []
+    const hasLegacyRemotePatch = (
+      typeof patch.remoteKbEnabled === 'boolean'
+      || typeof patch.remoteKbUrl === 'string'
+      || typeof patch.remoteKbApiKey === 'string'
+      || patch.clearRemoteKbApiKey === true
+      || typeof patch.remoteKbAuthHeader === 'string'
+      || typeof patch.remoteKbMode === 'string'
+      || typeof patch.remoteKbTopK === 'number'
+    )
+
+    if (Array.isArray(patch.remoteKbSources)) {
+      const seenIds = new Set()
+      nextSources = []
+      for (let i = 0; i < patch.remoteKbSources.length && nextSources.length < MAX_REMOTE_KB_SOURCES; i++) {
+        const rawItem = patch.remoteKbSources[i]
+        const prev = rawItem?.id ? existingById.get(rawItem.id) : null
+        const normalized = normalizeRemoteKbSource(rawItem, i, prev?.apiKey || '')
+        if (seenIds.has(normalized.id)) {
+          normalized.id = `${normalized.id}_${i + 1}`
+        }
+        seenIds.add(normalized.id)
+        nextSources.push(normalized)
+      }
+    } else if (hasLegacyRemotePatch) {
+      const firstPrev = nextSources[0] || {
+        id: 'rkb_default',
+        name: '远程知识库 1',
+        enabled: false,
+        url: '',
+        apiKey: '',
+        authHeader: 'Authorization',
+        mode: 'hybrid',
+        topK: 5,
+      }
+      const nextFirst = normalizeRemoteKbSource({
+        ...firstPrev,
+        ...(typeof patch.remoteKbEnabled === 'boolean' ? { enabled: patch.remoteKbEnabled } : {}),
+        ...(typeof patch.remoteKbUrl === 'string' ? { url: patch.remoteKbUrl.trim() } : {}),
+        ...(typeof patch.remoteKbAuthHeader === 'string' ? { authHeader: patch.remoteKbAuthHeader.trim() || 'Authorization' } : {}),
+        ...(typeof patch.remoteKbMode === 'string' ? { mode: patch.remoteKbMode } : {}),
+        ...(typeof patch.remoteKbTopK === 'number' && Number.isFinite(patch.remoteKbTopK) ? { topK: patch.remoteKbTopK } : {}),
+        ...(patch.clearRemoteKbApiKey === true
+          ? { clearApiKey: true }
+          : (typeof patch.remoteKbApiKey === 'string' && patch.remoteKbApiKey.trim()
+              ? { apiKey: patch.remoteKbApiKey.trim() }
+              : {})),
+      }, 0, firstPrev.apiKey || '')
+      if (nextSources.length === 0) {
+        if (nextFirst.url || nextFirst.apiKey || nextFirst.enabled) nextSources = [nextFirst]
+      } else {
+        nextSources[0] = nextFirst
+      }
+    }
+
+    const firstSource = nextSources[0]
     const next = {
       ...current,
       ...(typeof patch.glossaryText === 'string' ? { glossaryText: patch.glossaryText } : {}),
@@ -192,20 +342,30 @@ export class MeetingStore {
       ...(typeof patch.kbAssistCooldownSec === 'number' && Number.isFinite(patch.kbAssistCooldownSec)
         ? { kbAssistCooldownSec: Math.min(120, Math.max(1, Math.round(patch.kbAssistCooldownSec))) }
         : {}),
-      ...(typeof patch.remoteKbEnabled === 'boolean' ? { remoteKbEnabled: patch.remoteKbEnabled } : {}),
-      ...(typeof patch.remoteKbUrl === 'string' ? { remoteKbUrl: patch.remoteKbUrl.trim() } : {}),
-      ...(typeof patch.remoteKbAuthHeader === 'string'
-        ? { remoteKbAuthHeader: patch.remoteKbAuthHeader.trim() || 'Authorization' }
+      ...(typeof patch.kbAssistSensitivity === 'string' && ['proactive', 'balanced'].includes(patch.kbAssistSensitivity)
+        ? { kbAssistSensitivity: patch.kbAssistSensitivity }
         : {}),
-      ...(typeof patch.remoteKbMode === 'string' && ['hybrid', 'vector', 'keyword'].includes(patch.remoteKbMode)
-        ? { remoteKbMode: patch.remoteKbMode }
-        : {}),
-      ...(typeof patch.remoteKbTopK === 'number' && Number.isFinite(patch.remoteKbTopK)
-        ? { remoteKbTopK: Math.min(15, Math.max(1, Math.round(patch.remoteKbTopK))) }
-        : {}),
+      remoteKbSources: nextSources,
+      remoteKbEnabled: nextSources.some((s) => s.enabled && Boolean(s.url)),
+      remoteKbUrl: firstSource ? firstSource.url : '',
+      remoteKbApiKey: firstSource ? firstSource.apiKey : '',
+      remoteKbAuthHeader: firstSource ? firstSource.authHeader : 'Authorization',
+      remoteKbMode: firstSource ? firstSource.mode : 'hybrid',
+      remoteKbTopK: firstSource ? firstSource.topK : 5,
       ...(typeof patch.remoteKbPriority === 'string' && ['merge', 'local_first', 'remote_only'].includes(patch.remoteKbPriority)
         ? { remoteKbPriority: patch.remoteKbPriority }
         : {}),
+      ...(typeof patch.webSearchEnabled === 'boolean' ? { webSearchEnabled: patch.webSearchEnabled } : {}),
+      ...(typeof patch.webSearchProvider === 'string' && VALID_WEB_PROVIDERS.includes(patch.webSearchProvider.trim().toLowerCase())
+        ? { webSearchProvider: patch.webSearchProvider.trim().toLowerCase() }
+        : {}),
+      ...(typeof patch.webSearchUrl === 'string' ? { webSearchUrl: patch.webSearchUrl.trim() } : {}),
+      ...(typeof patch.webSearchTopK === 'number' && Number.isFinite(patch.webSearchTopK)
+        ? { webSearchTopK: Math.min(10, Math.max(1, Math.round(patch.webSearchTopK))) }
+        : {}),
+      ...(typeof patch.webSearchModel === 'string' ? { webSearchModel: patch.webSearchModel.trim() } : {}),
+      ...(typeof patch.webSearchLlmFallback === 'boolean' ? { webSearchLlmFallback: patch.webSearchLlmFallback } : {}),
+      webSearchApiKey: nextWebApiKey,
       ...(typeof patch.remoteParserEnabled === 'boolean' ? { remoteParserEnabled: patch.remoteParserEnabled } : {}),
       ...(typeof patch.remoteParserUrl === 'string' ? { remoteParserUrl: patch.remoteParserUrl.trim() } : {}),
       ...(typeof patch.remoteParserAuthHeader === 'string'
@@ -217,11 +377,11 @@ export class MeetingStore {
       ...(typeof patch.remoteParserFormat === 'string' && ['multipart', 'json'].includes(patch.remoteParserFormat)
         ? { remoteParserFormat: patch.remoteParserFormat }
         : {}),
-      remoteKbApiKey: nextKbApiKey,
       remoteParserApiKey: nextApiKey,
     }
     atomicWriteJson(this.settingsPath, next)
-    if (nextApiKey || nextKbApiKey) {
+    const hasAnySecret = Boolean(nextApiKey || nextWebApiKey || nextSources.some((s) => Boolean(s.apiKey)))
+    if (hasAnySecret) {
       try {
         chmodSync(this.settingsPath, 0o600)
       } catch {
@@ -334,6 +494,7 @@ export class MeetingStore {
     return {
       kbAssistEnabled: true,
       remoteKbEnabled: true,
+      webSearchEnabled: true,
       kbDocs: [],
       assistCards: [],
       ...meeting,
@@ -364,6 +525,7 @@ export class MeetingStore {
       qa: [],
       kbAssistEnabled: true,
       remoteKbEnabled: true,
+      webSearchEnabled: true,
       kbDocs: [],
       assistCards: [],
     }

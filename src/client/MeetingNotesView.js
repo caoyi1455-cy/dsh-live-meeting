@@ -133,6 +133,8 @@ export function MeetingNotesView() {
     model: '',
     autoKbAssist: true,
     kbAssistCooldownSec: 2,
+    kbAssistSensitivity: 'proactive',
+    remoteKbSources: [],
     remoteKbEnabled: false,
     remoteKbUrl: '',
     remoteKbAuthHeader: 'Authorization',
@@ -141,6 +143,14 @@ export function MeetingNotesView() {
     remoteKbPriority: 'merge',
     remoteKbHasKey: false,
     remoteKbApiKeyHint: '',
+    webSearchEnabled: false,
+    webSearchProvider: 'auto',
+    webSearchUrl: '',
+    webSearchTopK: 4,
+    webSearchModel: '',
+    webSearchLlmFallback: true,
+    webSearchHasKey: false,
+    webSearchApiKeyHint: '',
     remoteParserEnabled: false,
     remoteParserUrl: '',
     remoteParserAuthHeader: 'Authorization',
@@ -198,9 +208,13 @@ export function MeetingNotesView() {
 
   const [settingsDraft, setSettingsDraft] = useState(null)
   const [settingsSavedMsg, setSettingsSavedMsg] = useState('')
-  const [remoteKbKeyDraft, setRemoteKbKeyDraft] = useState('')
-  const [remoteKbTestBusy, setRemoteKbTestBusy] = useState(false)
-  const [remoteKbTestMsg, setRemoteKbTestMsg] = useState(null) // { ok: boolean, text: string }
+  const [hostOutdated, setHostOutdated] = useState(false)
+  const [remoteKbKeyDrafts, setRemoteKbKeyDrafts] = useState({})
+  const [remoteKbTestBusyMap, setRemoteKbTestBusyMap] = useState({})
+  const [remoteKbTestMsgMap, setRemoteKbTestMsgMap] = useState({})
+  const [webSearchKeyDraft, setWebSearchKeyDraft] = useState('')
+  const [webSearchTestBusy, setWebSearchTestBusy] = useState(false)
+  const [webSearchTestMsg, setWebSearchTestMsg] = useState(null)
   const [remoteKeyDraft, setRemoteKeyDraft] = useState('')
   const [remoteTestBusy, setRemoteTestBusy] = useState(false)
   const [remoteTestMsg, setRemoteTestMsg] = useState(null) // { ok: boolean, text: string }
@@ -301,6 +315,7 @@ export function MeetingNotesView() {
       setMeetings(data.meetings || [])
       setSettings(data.settings || {})
       setSettingsDraft(data.settings || {})
+      setHostOutdated(!data.capabilities?.multiRemoteKb && !Array.isArray(data.settings?.remoteKbSources))
       setPacks(Array.isArray(data.packs) ? data.packs : [])
       setStt(data.stt || { available: false, providers: [], selection: null })
       setDefaultModel(data.defaultModel || null)
@@ -528,9 +543,9 @@ export function MeetingNotesView() {
     })
   }
 
-  const handleStartRecording = async () => {
+  const handleStartRecording = async ({ continueCurrent = true } = {}) => {
     let target = activeMeeting
-    if (!target || target.status === 'completed') {
+    if (!target || !continueCurrent) {
       try {
         const created = await meetingApi.createMeeting({ language: selectedLang })
         target = created.meeting
@@ -604,18 +619,26 @@ export function MeetingNotesView() {
   }
 
   const handleResumeRecording = async () => {
-    if (!liveSession.recorder) return
-    liveSession.recorder.resume()
-    liveSession.status = 'recording'
-    liveSession.emit()
-    if (liveSession.meetingId) {
-      const updated = await meetingApi.updateMeeting({
-        id: liveSession.meetingId,
-        status: 'recording',
-      }).catch(() => null)
-      if (updated?.meeting && activeIdRef.current === liveSession.meetingId) {
-        setActiveMeeting(updated.meeting)
+    if (!liveSession.recorder) {
+      await handleStartRecording({ continueCurrent: true })
+      return
+    }
+    try {
+      await liveSession.recorder.resume()
+      liveSession.status = 'recording'
+      liveSession.emit()
+      if (liveSession.meetingId) {
+        const updated = await meetingApi.updateMeeting({
+          id: liveSession.meetingId,
+          status: 'recording',
+        }).catch(() => null)
+        if (updated?.meeting && activeIdRef.current === liveSession.meetingId) {
+          setActiveMeeting(updated.meeting)
+        }
       }
+    } catch {
+      // 若系统休眠等导致原音轨失效，自动无缝重建录音器续录当前会议
+      await handleStartRecording({ continueCurrent: true })
     }
   }
 
@@ -770,19 +793,64 @@ export function MeetingNotesView() {
     }
   }
 
-  const handleSaveSettings = async (extraPatch = {}) => {
+  const getDraftRemoteSources = (draft) => {
+    if (Array.isArray(draft?.remoteKbSources)) {
+      return draft.remoteKbSources
+    }
+    if (typeof draft?.remoteKbUrl === 'string' && draft.remoteKbUrl.trim()) {
+      return [{
+        id: 'rkb_default',
+        name: '远程知识库 1',
+        enabled: Boolean(draft.remoteKbEnabled),
+        url: draft.remoteKbUrl.trim(),
+        authHeader: draft.remoteKbAuthHeader || 'Authorization',
+        mode: draft.remoteKbMode || 'hybrid',
+        topK: draft.remoteKbTopK ?? 5,
+        hasKey: Boolean(draft.remoteKbHasKey),
+        apiKeyHint: draft.remoteKbApiKeyHint || '',
+      }]
+    }
+    return []
+  }
+
+  const handleSaveSettings = async (extraPatch = {}, overrideSources = null) => {
     if (!settingsDraft) return
     try {
+      const baseSources = overrideSources !== null ? overrideSources : getDraftRemoteSources(settingsDraft)
+      const serializedSources = baseSources.map((src) => {
+        const keyDraft = (remoteKbKeyDrafts[src.id] || '').trim()
+        return {
+          id: src.id,
+          name: src.name,
+          enabled: src.enabled !== false,
+          url: src.url || '',
+          authHeader: src.authHeader || 'Authorization',
+          mode: src.mode || 'hybrid',
+          topK: Number(src.topK) || 5,
+          ...(src.clearApiKey === true
+            ? { clearApiKey: true }
+            : (keyDraft ? { apiKey: keyDraft } : {})),
+        }
+      })
       const payload = {
         ...settingsDraft,
-        ...(remoteKbKeyDraft.trim() ? { remoteKbApiKey: remoteKbKeyDraft.trim() } : {}),
+        remoteKbSources: serializedSources,
+        ...(webSearchKeyDraft.trim() ? { webSearchApiKey: webSearchKeyDraft.trim() } : {}),
         ...(remoteKeyDraft.trim() ? { remoteParserApiKey: remoteKeyDraft.trim() } : {}),
         ...extraPatch,
       }
       const res = await meetingApi.updateSettings(payload)
+      if (!Array.isArray(res.settings?.remoteKbSources)) {
+        // 旧后端宿主未重启，忽略了 remoteKbSources —— 绝不覆盖当前表单以免抹掉用户填写的第 2 个库
+        setHostOutdated(true)
+        showBanner('error', t('settings.hostOutdatedWarn'), 0)
+        return
+      }
+      setHostOutdated(false)
       setSettings(res.settings)
       setSettingsDraft(res.settings)
-      setRemoteKbKeyDraft('')
+      setRemoteKbKeyDrafts({})
+      setWebSearchKeyDraft('')
       setRemoteKeyDraft('')
       setSettingsSavedMsg(t('settings.saved'))
       setTimeout(() => setSettingsSavedMsg(''), 2500)
@@ -791,23 +859,106 @@ export function MeetingNotesView() {
     }
   }
 
-  const handleTestRemoteKb = async () => {
-    if (remoteKbTestBusy) return
-    setRemoteKbTestBusy(true)
-    setRemoteKbTestMsg(null)
+  const handleAddRemoteKbSource = () => {
+    const draft = settingsDraft || settings
+    const list = getDraftRemoteSources(draft)
+    if (list.length >= 6) return
+    const nextIdx = list.length + 1
+    const newItem = {
+      id: `rkb_${Date.now().toString(36)}_${nextIdx}`,
+      name: `远程知识库 ${nextIdx}`,
+      enabled: true,
+      url: '',
+      authHeader: 'Authorization',
+      mode: 'hybrid',
+      topK: 5,
+      hasKey: false,
+      apiKeyHint: '',
+    }
+    setSettingsDraft({ ...draft, remoteKbSources: [...list, newItem] })
+  }
+
+  const handleUpdateRemoteKbSource = (id, patch) => {
+    const draft = settingsDraft || settings
+    const list = getDraftRemoteSources(draft).map((s) => (s.id === id ? { ...s, ...patch } : s))
+    setSettingsDraft({ ...draft, remoteKbSources: list })
+  }
+
+  const handleDeleteRemoteKbSource = (id) => {
+    const draft = settingsDraft || settings
+    const list = getDraftRemoteSources(draft).filter((s) => s.id !== id)
+    setSettingsDraft({ ...draft, remoteKbSources: list })
+    setRemoteKbKeyDrafts((prev) => {
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
+
+  const handleClearRemoteKbSourceKey = (id) => {
+    const draft = settingsDraft || settings
+    const list = getDraftRemoteSources(draft).map((s) => (s.id === id ? { ...s, clearApiKey: true } : s))
+    void handleSaveSettings({}, list)
+  }
+
+  const handleTestRemoteKbSource = async (src) => {
+    if (!src || remoteKbTestBusyMap[src.id]) return
+    setRemoteKbTestBusyMap((prev) => ({ ...prev, [src.id]: true }))
+    setRemoteKbTestMsgMap((prev) => ({ ...prev, [src.id]: null }))
+    try {
+      const keyDraft = (remoteKbKeyDrafts[src.id] || '').trim()
+      const res = await meetingApi.testRemoteKb({
+        sourceId: src.id,
+        remoteKbUrl: src.url || '',
+        remoteKbAuthHeader: src.authHeader || 'Authorization',
+        remoteKbMode: src.mode || 'hybrid',
+        ...(keyDraft ? { remoteKbApiKey: keyDraft } : {}),
+      })
+      setRemoteKbTestMsgMap((prev) => ({
+        ...prev,
+        [src.id]: { ok: Boolean(res.ok), text: res.message || (res.ok ? 'OK' : 'Error') },
+      }))
+    } catch (err) {
+      setRemoteKbTestMsgMap((prev) => ({
+        ...prev,
+        [src.id]: { ok: false, text: err.message || String(err) },
+      }))
+    } finally {
+      setRemoteKbTestBusyMap((prev) => ({ ...prev, [src.id]: false }))
+    }
+  }
+
+  const handleTestWebSearch = async () => {
+    if (webSearchTestBusy) return
+    setWebSearchTestBusy(true)
+    setWebSearchTestMsg(null)
     try {
       const draft = settingsDraft || settings
-      const res = await meetingApi.testRemoteKb({
-        remoteKbUrl: draft.remoteKbUrl || '',
-        remoteKbAuthHeader: draft.remoteKbAuthHeader || 'Authorization',
-        remoteKbMode: draft.remoteKbMode || 'hybrid',
-        ...(remoteKbKeyDraft.trim() ? { remoteKbApiKey: remoteKbKeyDraft.trim() } : {}),
+      const res = await meetingApi.testWebSearch({
+        webSearchProvider: draft.webSearchProvider || 'auto',
+        webSearchUrl: draft.webSearchUrl || '',
+        webSearchTopK: draft.webSearchTopK ?? 4,
+        webSearchModel: draft.webSearchModel || '',
+        webSearchLlmFallback: draft.webSearchLlmFallback !== false,
+        ...(webSearchKeyDraft.trim() ? { webSearchApiKey: webSearchKeyDraft.trim() } : {}),
       })
-      setRemoteKbTestMsg({ ok: Boolean(res.ok), text: res.message || (res.ok ? 'OK' : 'Error') })
+      const msg = res.message || (res.ok ? 'OK' : 'Error')
+      if (!res.ok && /404|not found/i.test(msg)) {
+        setHostOutdated(true)
+        setWebSearchTestMsg({ ok: false, text: t('settings.hostOutdatedWarn') })
+      } else {
+        setWebSearchTestMsg({ ok: Boolean(res.ok), text: msg })
+      }
     } catch (err) {
-      setRemoteKbTestMsg({ ok: false, text: err.message || String(err) })
+      const msg = err.message || String(err)
+      if (/404|not found/i.test(msg)) {
+        setHostOutdated(true)
+        setWebSearchTestMsg({ ok: false, text: t('settings.hostOutdatedWarn') })
+      } else {
+        setWebSearchTestMsg({ ok: false, text: msg })
+      }
     } finally {
-      setRemoteKbTestBusy(false)
+      setWebSearchTestBusy(false)
     }
   }
 
@@ -992,42 +1143,76 @@ export function MeetingNotesView() {
         onKeyDown: (e) => { if (e.key === 'Enter') e.currentTarget.blur() },
       }),
 
-      // Unified pill recording dock
-      h('div', { className: `dmn-rec-dock${isThisRecording ? ' recording' : ''}` },
-        !isThisRecording && !isThisPaused
+      // Unified pill recording dock (pause, resume, and continue-current-meeting supported)
+      h('div', { className: `dmn-rec-dock${isThisRecording ? ' recording' : ((isThisPaused || activeMeeting?.status === 'paused') ? ' paused' : '')}` },
+        isThisRecording
           ? h(Fragment, null,
-              h('span', { className: 'dmn-rec-state' },
-                h('span', { className: 'dmn-dot', style: { color: '#94A3B8' } }),
-                h('span', { className: 'dmn-rec-timer' }, formatElapsed(displayElapsedMs)),
-              ),
-              h('button', {
-                className: 'dmn-btn dmn-btn-record',
-                disabled: recState.status === 'recording' && recState.meetingId !== activeMeeting?.id,
-                onClick: () => void handleStartRecording(),
-              }, h(MicIcon, { size: 13 }), t('controls.start')),
-            )
-          : h(Fragment, null,
-              h('span', { className: `dmn-rec-state${isThisRecording ? ' recording' : ''}` },
+              h('span', { className: 'dmn-rec-state recording' },
                 h('span', { className: 'dmn-dot' }),
-                h('span', null, isThisRecording ? t('controls.recording') : t('controls.paused')),
+                h('span', null, t('controls.recording')),
               ),
               h('span', { className: 'dmn-rec-timer' }, formatElapsed(displayElapsedMs)),
-              isThisRecording
-                ? h('div', { className: 'dmn-wave recording', 'aria-hidden': 'true' },
-                    WAVE_WEIGHTS.map((w, idx) =>
-                      h('span', {
-                        key: idx,
-                        className: 'dmn-wave-bar',
-                        style: { height: `${Math.max(3, Math.round(4 + recState.level * 14 * w))}px` },
-                      }),
-                    ),
-                  )
-                : null,
-              isThisRecording
-                ? h('button', { className: 'dmn-btn dmn-btn-pill dmn-btn-sm', onClick: () => void handlePauseRecording() }, t('controls.pause'))
-                : h('button', { className: 'dmn-btn dmn-btn-primary dmn-btn-pill dmn-btn-sm', onClick: () => void handleResumeRecording() }, t('controls.resume')),
-              h('button', { className: 'dmn-btn dmn-btn-stop-soft dmn-btn-sm', onClick: () => void handleStopRecording() }, t('controls.stop')),
-            ),
+              h('div', { className: 'dmn-wave recording', 'aria-hidden': 'true' },
+                WAVE_WEIGHTS.map((w, idx) =>
+                  h('span', {
+                    key: idx,
+                    className: 'dmn-wave-bar',
+                    style: { height: `${Math.max(3, Math.round(4 + recState.level * 14 * w))}px` },
+                  }),
+                ),
+              ),
+              h('button', {
+                className: 'dmn-btn dmn-btn-pause-soft dmn-btn-sm',
+                onClick: () => void handlePauseRecording(),
+              }, `⏸ ${t('controls.pause')}`),
+              h('button', {
+                className: 'dmn-btn dmn-btn-stop-soft dmn-btn-sm',
+                onClick: () => void handleStopRecording(),
+              }, t('controls.stop')),
+            )
+          : (isThisPaused || activeMeeting?.status === 'paused')
+            ? h(Fragment, null,
+                h('span', { className: 'dmn-rec-state paused' },
+                  h('span', { className: 'dmn-dot' }),
+                  h('span', null, t('controls.paused')),
+                ),
+                h('span', { className: 'dmn-rec-timer' }, formatElapsed(displayElapsedMs)),
+                h('button', {
+                  className: 'dmn-btn dmn-btn-primary dmn-btn-pill dmn-btn-sm',
+                  disabled: recState.status === 'recording' && recState.meetingId !== activeMeeting?.id,
+                  onClick: () => void handleResumeRecording(),
+                }, `▶ ${t('controls.resume')}`),
+                isThisPaused
+                  ? h('button', {
+                      className: 'dmn-btn dmn-btn-stop-soft dmn-btn-sm',
+                      onClick: () => void handleStopRecording(),
+                    }, t('controls.stop'))
+                  : null,
+              )
+            : activeMeeting?.status === 'completed'
+              ? h(Fragment, null,
+                  h('span', { className: 'dmn-rec-state' },
+                    h('span', { className: 'dmn-dot', style: { color: '#94A3B8' } }),
+                    h('span', null, t('controls.completed')),
+                  ),
+                  h('span', { className: 'dmn-rec-timer' }, formatElapsed(displayElapsedMs)),
+                  h('button', {
+                    className: 'dmn-btn dmn-btn-primary dmn-btn-pill dmn-btn-sm',
+                    disabled: recState.status === 'recording' && recState.meetingId !== activeMeeting?.id,
+                    onClick: () => void handleStartRecording({ continueCurrent: true }),
+                  }, `▶ ${t('controls.continueMeeting')}`),
+                )
+              : h(Fragment, null,
+                  h('span', { className: 'dmn-rec-state' },
+                    h('span', { className: 'dmn-dot', style: { color: '#94A3B8' } }),
+                    h('span', { className: 'dmn-rec-timer' }, formatElapsed(displayElapsedMs)),
+                  ),
+                  h('button', {
+                    className: 'dmn-btn dmn-btn-record',
+                    disabled: recState.status === 'recording' && recState.meetingId !== activeMeeting?.id,
+                    onClick: () => void handleStartRecording({ continueCurrent: true }),
+                  }, h(MicIcon, { size: 13 }), t('controls.start')),
+                ),
       ),
 
       // Export dropdown
@@ -1548,97 +1733,173 @@ export function MeetingNotesView() {
 
   const renderSettingsTab = () => {
     const draft = settingsDraft || settings
+    const remoteSources = getDraftRemoteSources(draft)
+    const savedSources = getDraftRemoteSources(settings)
+    const savedEnabledCount = savedSources.filter((s) => s && s.enabled !== false && String(s.url || '').trim()).length
+    const savedCountLabel = t('settings.remoteKbSavedCount')
+      .replace('{saved}', String(savedSources.length))
+      .replace('{enabled}', String(savedEnabledCount))
+    const hasUnsavedRemoteChange = JSON.stringify(remoteSources.map((s) => ({
+      id: s.id, name: s.name, enabled: s.enabled !== false, url: s.url || '', authHeader: s.authHeader || 'Authorization', mode: s.mode || 'hybrid', topK: Number(s.topK) || 5,
+    }))) !== JSON.stringify(savedSources.map((s) => ({
+      id: s.id, name: s.name, enabled: s.enabled !== false, url: s.url || '', authHeader: s.authHeader || 'Authorization', mode: s.mode || 'hybrid', topK: Number(s.topK) || 5,
+    }))) || Object.values(remoteKbKeyDrafts).some((v) => String(v || '').trim().length > 0)
+    const webProvider = draft.webSearchProvider || 'auto'
+    const isLlmOnlyWeb = webProvider === 'llm_only'
+    const isZeroConfigWeb = webProvider === 'auto' || webProvider === 'builtin_open' || isLlmOnlyWeb
+    const isOfficialApiWeb = webProvider === 'bocha' || webProvider === 'tavily' || webProvider === 'serper'
     return h('div', { className: 'dmn-scroll' },
+      hostOutdated
+        ? h('div', {
+            className: 'dmn-card',
+            style: {
+              borderColor: 'rgba(245, 158, 11, 0.55)',
+              background: 'rgba(245, 158, 11, 0.1)',
+              color: '#92400E',
+              fontSize: '12px',
+              lineHeight: 1.55,
+              fontWeight: 500,
+            },
+          }, `⚠ ${t('settings.hostOutdatedWarn')}`)
+        : null,
       h('div', { className: 'dmn-card', style: { display: 'flex', flexDirection: 'column', gap: '9px', borderColor: 'rgba(2, 132, 199, 0.25)' } },
-        h('div', { className: 'dmn-card-title', style: { color: '#0369A1', marginBottom: '2px' } }, t('settings.remoteKbTitle')),
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h('div', { className: 'dmn-card-title', style: { color: '#0369A1', marginBottom: 0 } }, t('settings.remoteKbTitle')),
+            h('span', { className: 'dmn-badge', style: { background: 'rgba(2, 132, 199, 0.1)', color: '#0369A1' } }, savedCountLabel),
+          ),
+          h('button', {
+            className: 'dmn-btn dmn-btn-sm',
+            disabled: remoteSources.length >= 6,
+            onClick: handleAddRemoteKbSource,
+          }, `+ ${t('settings.remoteKbAdd')}`),
+        ),
+        hasUnsavedRemoteChange
+          ? h('div', { style: { fontSize: '11px', color: '#B45309', fontWeight: 500 } }, `● ${t('settings.unsavedHint')}`)
+          : null,
         h('p', { style: { margin: 0, fontSize: '11.5px', color: 'var(--dmn-text-2)', lineHeight: 1.55 } },
           t('settings.remoteKbHint'),
         ),
-        h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 500 } },
-          h('input', {
-            type: 'checkbox',
-            checked: Boolean(draft.remoteKbEnabled),
-            onChange: (e) => setSettingsDraft({ ...draft, remoteKbEnabled: e.target.checked }),
-          }),
-          h('span', null, t('settings.remoteKbEnable')),
-        ),
+        remoteSources.length === 0
+          ? h('div', { style: { fontSize: '11.5px', color: 'var(--dmn-text-3)', padding: '6px 0' } }, t('settings.remoteKbEmpty'))
+          : remoteSources.map((src, idx) => {
+              const testBusy = Boolean(remoteKbTestBusyMap[src.id])
+              const testMsg = remoteKbTestMsgMap[src.id]
+              return h('div', { key: src.id || idx, className: 'dmn-rkb-item' },
+                h('div', { className: 'dmn-rkb-item-head' },
+                  h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer', fontWeight: 500, fontSize: '11.5px' } },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: src.enabled !== false,
+                      onChange: (e) => handleUpdateRemoteKbSource(src.id, { enabled: e.target.checked }),
+                    }),
+                    h('span', null, t('settings.remoteKbItemEnable')),
+                  ),
+                  h('input', {
+                    className: 'dmn-input',
+                    style: { flex: 1, minWidth: '110px', padding: '4px 8px', fontWeight: 600 },
+                    value: src.name || '',
+                    placeholder: t('settings.remoteKbNamePlaceholder'),
+                    onChange: (e) => handleUpdateRemoteKbSource(src.id, { name: e.target.value }),
+                  }),
+                  h('button', {
+                    className: 'dmn-btn dmn-btn-ghost dmn-btn-sm',
+                    style: { color: '#dc2626' },
+                    onClick: () => handleDeleteRemoteKbSource(src.id),
+                  }, t('settings.remoteKbDelete')),
+                ),
+                h('label', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+                  h('span', { style: { fontSize: '11px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbUrl')),
+                  h('input', {
+                    className: 'dmn-input',
+                    type: 'url',
+                    value: src.url || '',
+                    placeholder: t('settings.remoteKbUrlPlaceholder'),
+                    onChange: (e) => handleUpdateRemoteKbSource(src.id, { url: e.target.value }),
+                  }),
+                ),
+                h('label', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+                  h('span', { style: { fontSize: '11px', color: 'var(--dmn-text-2)' } },
+                    `${t('settings.remoteKbApiKey')}${src.hasKey ? `（${t('settings.remoteParserKeySaved')}${src.apiKeyHint}）` : ''}`,
+                  ),
+                  h('div', { style: { display: 'flex', gap: '6px' } },
+                    h('input', {
+                      className: 'dmn-input',
+                      style: { flex: 1 },
+                      type: 'password',
+                      autoComplete: 'off',
+                      value: remoteKbKeyDrafts[src.id] || '',
+                      placeholder: src.hasKey ? t('settings.remoteParserKeyKeep') : 'sk-...',
+                      onChange: (e) => setRemoteKbKeyDrafts((prev) => ({ ...prev, [src.id]: e.target.value })),
+                    }),
+                    src.hasKey
+                      ? h('button', {
+                          className: 'dmn-btn dmn-btn-sm',
+                          onClick: () => handleClearRemoteKbSourceKey(src.id),
+                        }, t('settings.remoteParserClearKey'))
+                      : null,
+                  ),
+                ),
+                h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 78px 1fr', gap: '6px' } },
+                  h('label', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+                    h('span', { style: { fontSize: '11px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbAuthHeader')),
+                    h('input', {
+                      className: 'dmn-input',
+                      value: src.authHeader || 'Authorization',
+                      onChange: (e) => handleUpdateRemoteKbSource(src.id, { authHeader: e.target.value }),
+                    }),
+                  ),
+                  h('label', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+                    h('span', { style: { fontSize: '11px', color: 'var(--dmn-text-2)' } }, 'Top-K'),
+                    h('input', {
+                      className: 'dmn-input',
+                      type: 'number',
+                      min: 1,
+                      max: 15,
+                      value: src.topK ?? 5,
+                      onChange: (e) => handleUpdateRemoteKbSource(src.id, { topK: Number(e.target.value) || 5 }),
+                    }),
+                  ),
+                  h('label', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+                    h('span', { style: { fontSize: '11px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbMode')),
+                    h('select', {
+                      className: 'dmn-select',
+                      value: src.mode || 'hybrid',
+                      onChange: (e) => handleUpdateRemoteKbSource(src.id, { mode: e.target.value }),
+                    },
+                      h('option', { value: 'hybrid' }, 'hybrid'),
+                      h('option', { value: 'vector' }, 'vector'),
+                      h('option', { value: 'keyword' }, 'keyword'),
+                    ),
+                  ),
+                ),
+                h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+                  h('button', {
+                    className: 'dmn-btn dmn-btn-sm',
+                    disabled: testBusy || !src.url,
+                    onClick: () => void handleTestRemoteKbSource(src),
+                  }, testBusy ? t('settings.remoteKbTesting') : t('settings.remoteKbTest')),
+                  testMsg
+                    ? h('span', {
+                        style: {
+                          fontSize: '11px',
+                          color: testMsg.ok ? '#15803d' : '#dc2626',
+                        },
+                      }, testMsg.text)
+                    : null,
+                ),
+              )
+            }),
         h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbUrl')),
-          h('input', {
-            className: 'dmn-input',
-            type: 'url',
-            value: draft.remoteKbUrl || '',
-            placeholder: t('settings.remoteKbUrlPlaceholder'),
-            onChange: (e) => setSettingsDraft({ ...draft, remoteKbUrl: e.target.value }),
-          }),
-        ),
-        h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } },
-            `${t('settings.remoteKbApiKey')}${draft.remoteKbHasKey ? `（${t('settings.remoteParserKeySaved')}${draft.remoteKbApiKeyHint}）` : ''}`,
-          ),
-          h('div', { style: { display: 'flex', gap: '6px' } },
-            h('input', {
-              className: 'dmn-input',
-              style: { flex: 1 },
-              type: 'password',
-              autoComplete: 'off',
-              value: remoteKbKeyDraft,
-              placeholder: draft.remoteKbHasKey ? t('settings.remoteParserKeyKeep') : 'sk-...',
-              onChange: (e) => setRemoteKbKeyDraft(e.target.value),
-            }),
-            draft.remoteKbHasKey
-              ? h('button', {
-                  className: 'dmn-btn dmn-btn-sm',
-                  onClick: () => void handleSaveSettings({ clearRemoteKbApiKey: true }),
-                }, t('settings.remoteParserClearKey'))
-              : null,
-          ),
-        ),
-        h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
-          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbAuthHeader')),
-            h('input', {
-              className: 'dmn-input',
-              value: draft.remoteKbAuthHeader || 'Authorization',
-              onChange: (e) => setSettingsDraft({ ...draft, remoteKbAuthHeader: e.target.value }),
-            }),
-          ),
-          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbTopK')),
-            h('input', {
-              className: 'dmn-input',
-              type: 'number',
-              min: 1,
-              max: 15,
-              value: draft.remoteKbTopK ?? 5,
-              onChange: (e) => setSettingsDraft({ ...draft, remoteKbTopK: Number(e.target.value) || 5 }),
-            }),
-          ),
-        ),
-        h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
-          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbMode')),
-            h('select', {
-              className: 'dmn-select',
-              value: draft.remoteKbMode || 'hybrid',
-              onChange: (e) => setSettingsDraft({ ...draft, remoteKbMode: e.target.value }),
-            },
-              h('option', { value: 'hybrid' }, t('settings.remoteKbModeHybrid')),
-              h('option', { value: 'vector' }, t('settings.remoteKbModeVector')),
-              h('option', { value: 'keyword' }, t('settings.remoteKbModeKeyword')),
-            ),
-          ),
-          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbPriority')),
-            h('select', {
-              className: 'dmn-select',
-              value: draft.remoteKbPriority || 'merge',
-              onChange: (e) => setSettingsDraft({ ...draft, remoteKbPriority: e.target.value }),
-            },
-              h('option', { value: 'merge' }, t('settings.remoteKbPriorityMerge')),
-              h('option', { value: 'local_first' }, t('settings.remoteKbPriorityLocalFirst')),
-              h('option', { value: 'remote_only' }, t('settings.remoteKbPriorityRemoteOnly')),
-            ),
+          h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbPriority')),
+          h('select', {
+            className: 'dmn-select',
+            value: draft.remoteKbPriority || 'merge',
+            onChange: (e) => setSettingsDraft({ ...draft, remoteKbPriority: e.target.value }),
+          },
+            h('option', { value: 'merge' }, t('settings.remoteKbPriorityMerge')),
+            h('option', { value: 'local_first' }, t('settings.remoteKbPriorityLocalFirst')),
+            h('option', { value: 'remote_only' }, t('settings.remoteKbPriorityRemoteOnly')),
           ),
         ),
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', paddingTop: '2px' } },
@@ -1646,19 +1907,153 @@ export function MeetingNotesView() {
             className: 'dmn-btn dmn-btn-primary dmn-btn-sm',
             onClick: () => void handleSaveSettings(),
           }, t('settings.save')),
+          settingsSavedMsg ? h('span', { style: { fontSize: '11.5px', color: '#16a34a' } }, settingsSavedMsg) : null,
+        ),
+      ),
+
+      h('div', { className: 'dmn-card', style: { display: 'flex', flexDirection: 'column', gap: '9px', borderColor: 'rgba(14, 165, 233, 0.28)' } },
+        h('div', { className: 'dmn-card-title', style: { color: '#0284C7', marginBottom: '2px' } }, t('settings.webSearchTitle')),
+        h('p', { style: { margin: 0, fontSize: '11.5px', color: 'var(--dmn-text-2)', lineHeight: 1.55 } },
+          t('settings.webSearchHint'),
+        ),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 500 } },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(draft.webSearchEnabled),
+            onChange: (e) => setSettingsDraft({ ...draft, webSearchEnabled: e.target.checked }),
+          }),
+          h('span', null, t('settings.webSearchEnable')),
+        ),
+        h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 84px', gap: '8px' } },
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.webSearchProvider')),
+            h('select', {
+              className: 'dmn-select',
+              value: webProvider,
+              onChange: (e) => setSettingsDraft({ ...draft, webSearchProvider: e.target.value }),
+            },
+              h('option', { value: 'auto' }, t('settings.webSearchProviderAuto')),
+              h('option', { value: 'llm_only' }, t('settings.webSearchProviderLlmOnly')),
+              h('option', { value: 'bocha' }, t('settings.webSearchProviderBocha')),
+              h('option', { value: 'tavily' }, t('settings.webSearchProviderTavily')),
+              h('option', { value: 'serper' }, t('settings.webSearchProviderSerper')),
+              h('option', { value: 'searxng' }, t('settings.webSearchProviderSearxng')),
+              h('option', { value: 'custom' }, t('settings.webSearchProviderCustom')),
+              h('option', { value: 'builtin_open' }, t('settings.webSearchProviderBuiltinOpen')),
+            ),
+          ),
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.webSearchTopK')),
+            h('input', {
+              className: 'dmn-input',
+              type: 'number',
+              min: 1,
+              max: 10,
+              disabled: isLlmOnlyWeb,
+              value: draft.webSearchTopK ?? 4,
+              onChange: (e) => setSettingsDraft({ ...draft, webSearchTopK: Number(e.target.value) || 4 }),
+            }),
+          ),
+        ),
+        h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.webSearchModel')),
+          h('select', {
+            className: 'dmn-select',
+            value: draft.webSearchModel || '',
+            onChange: (e) => setSettingsDraft({ ...draft, webSearchModel: e.target.value }),
+          },
+            h('option', { value: '' },
+              `${t('settings.webSearchModelFollow')}${(selectedModel || defaultModel) ? ` (${selectedModel || defaultModel})` : ''}`,
+            ),
+            modelGroups.map((group) =>
+              h('optgroup', { key: group.providerId, label: group.providerName },
+                group.models.map((m) =>
+                  h('option', { key: m.route, value: m.route },
+                    m.name !== m.id ? `${m.name} (${m.id})` : m.route,
+                  ),
+                ),
+              ),
+            ),
+            draft.webSearchModel && !modelGroups.some((g) => g.models.some((m) => m.route === draft.webSearchModel))
+              ? h('option', { value: draft.webSearchModel }, draft.webSearchModel)
+              : null,
+          ),
+        ),
+        !isLlmOnlyWeb
+          ? h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px' } },
+              h('input', {
+                type: 'checkbox',
+                checked: draft.webSearchLlmFallback !== false,
+                onChange: (e) => setSettingsDraft({ ...draft, webSearchLlmFallback: e.target.checked }),
+              }),
+              h('span', null, t('settings.webSearchLlmFallback')),
+            )
+          : null,
+        isZeroConfigWeb
+          ? h('div', {
+              style: {
+                padding: '8px 10px',
+                borderRadius: '8px',
+                background: isLlmOnlyWeb ? 'rgba(99, 102, 241, 0.08)' : 'rgba(14, 165, 233, 0.08)',
+                border: isLlmOnlyWeb ? '1px solid rgba(99, 102, 241, 0.25)' : '1px solid rgba(14, 165, 233, 0.24)',
+                fontSize: '11.5px',
+                color: isLlmOnlyWeb ? '#4338CA' : '#0369A1',
+                lineHeight: 1.55,
+              },
+            }, isLlmOnlyWeb ? t('settings.webSearchLlmOnlyHint') : t('settings.webSearchZeroConfigHint'))
+          : h(Fragment, null,
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } },
+                  isOfficialApiWeb ? t('settings.webSearchUrlOptional') : t('settings.webSearchUrl'),
+                ),
+                h('input', {
+                  className: 'dmn-input',
+                  type: 'url',
+                  value: draft.webSearchUrl || '',
+                  placeholder: t('settings.webSearchUrlPlaceholder'),
+                  onChange: (e) => setSettingsDraft({ ...draft, webSearchUrl: e.target.value }),
+                }),
+              ),
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } },
+                  `${t('settings.webSearchApiKey')}${draft.webSearchHasKey ? `（${t('settings.remoteParserKeySaved')}${draft.webSearchApiKeyHint}）` : ''}`,
+                ),
+                h('div', { style: { display: 'flex', gap: '6px' } },
+                  h('input', {
+                    className: 'dmn-input',
+                    style: { flex: 1 },
+                    type: 'password',
+                    autoComplete: 'off',
+                    value: webSearchKeyDraft,
+                    placeholder: draft.webSearchHasKey ? t('settings.remoteParserKeyKeep') : 'sk-...',
+                    onChange: (e) => setWebSearchKeyDraft(e.target.value),
+                  }),
+                  draft.webSearchHasKey
+                    ? h('button', {
+                        className: 'dmn-btn dmn-btn-sm',
+                        onClick: () => void handleSaveSettings({ clearWebSearchApiKey: true }),
+                      }, t('settings.remoteParserClearKey'))
+                    : null,
+                ),
+              ),
+            ),
+        h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', paddingTop: '2px' } },
+          h('button', {
+            className: 'dmn-btn dmn-btn-primary dmn-btn-sm',
+            onClick: () => void handleSaveSettings(),
+          }, t('settings.save')),
           h('button', {
             className: 'dmn-btn dmn-btn-sm',
-            disabled: remoteKbTestBusy || !draft.remoteKbUrl,
-            onClick: () => void handleTestRemoteKb(),
-          }, remoteKbTestBusy ? t('settings.remoteKbTesting') : t('settings.remoteKbTest')),
-          settingsSavedMsg ? h('span', { style: { fontSize: '11.5px', color: '#16a34a' } }, settingsSavedMsg) : null,
-          remoteKbTestMsg
+            disabled: webSearchTestBusy,
+            onClick: () => void handleTestWebSearch(),
+          }, webSearchTestBusy ? t('settings.webSearchTesting') : t('settings.webSearchTest')),
+          webSearchTestMsg
             ? h('span', {
                 style: {
                   fontSize: '11.5px',
-                  color: remoteKbTestMsg.ok ? '#15803d' : '#dc2626',
+                  color: webSearchTestMsg.ok ? '#15803d' : '#dc2626',
                 },
-              }, remoteKbTestMsg.text)
+              }, webSearchTestMsg.text)
             : null,
         ),
       ),
@@ -1745,6 +2140,17 @@ export function MeetingNotesView() {
             value: draft.kbAssistCooldownSec ?? 2,
             onChange: (e) => setSettingsDraft({ ...draft, kbAssistCooldownSec: Number(e.target.value) || 2 }),
           }),
+        ),
+        h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.kbSensitivity')),
+          h('select', {
+            className: 'dmn-select',
+            value: draft.kbAssistSensitivity || 'proactive',
+            onChange: (e) => setSettingsDraft({ ...draft, kbAssistSensitivity: e.target.value }),
+          },
+            h('option', { value: 'proactive' }, t('settings.kbSensitivityProactive')),
+            h('option', { value: 'balanced' }, t('settings.kbSensitivityBalanced')),
+          ),
         ),
 
         h('div', { style: { borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.16))', paddingTop: '10px' } },

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
@@ -16,7 +16,8 @@ import { askAboutMeeting, generateFinalMinutes, generateLiveSummary, listAvailab
 import { createMeetingRoutes } from '../src/host/routes.js'
 import { buildMeetingTools } from '../src/host/tools.js'
 import { parseDocument, testRemoteParser } from '../src/host/kbParser.js'
-import { resolveRemoteKbUrls, searchRemoteKb, testRemoteKb } from '../src/host/remoteKb.js'
+import { resolveRemoteKbUrls, searchMultipleRemoteKbs, searchRemoteKb, testRemoteKb } from '../src/host/remoteKb.js'
+import { searchWeb, inspectDshSearchTools } from '../src/host/webSearch.js'
 import {
   buildKbVocabulary,
   chunkDocumentSections,
@@ -221,6 +222,8 @@ test('Host HTTP routes serve bootstrap, meeting CRUD, transcription, and export 
   try {
     const boot = await (await fetch(`${base}/bootstrap`)).json()
     assert.equal(boot.ok, true)
+    assert.equal(boot.capabilities?.multiRemoteKb, true)
+    assert.equal(boot.capabilities?.webSearch, true)
     assert.equal(boot.defaultModel, 'sys/default')
     assert.equal(boot.stt.available, true)
 
@@ -320,6 +323,18 @@ test('Built client bundle loads cleanly under window.__ModuleLoader__ and regist
   assert.match(bundleCode, /资料库没有该资料/)
   assert.match(bundleCode, /useState\(false\)/)
   assert.match(bundleCode, /\[\.\.\.filtered\]\.reverse\(\)/)
+  assert.match(bundleCode, /暂停录音/)
+  assert.match(bundleCode, /继续本场录音/)
+  assert.match(bundleCode, /dmn-btn-pause-soft/)
+  assert.match(bundleCode, /添加远程知识库/)
+  assert.match(bundleCode, /知识库未命中 · 联网搜索参考/)
+  assert.match(bundleCode, /web-answered/)
+  assert.match(bundleCode, /联网兜底/)
+  assert.match(bundleCode, /hostOutdated/)
+  assert.match(bundleCode, /开箱即用/)
+  assert.match(bundleCode, /llm-answered/)
+  assert.match(bundleCode, /大模型直接兜底/)
+  assert.match(bundleCode, /兜底大模型/)
 })
 
 function buildTestZip(fileMap) {
@@ -655,7 +670,7 @@ test('End-to-end KB upload, auto-assist streaming, not-found notice, concurrent 
 
   try {
     const health = await (await fetch(`${base}/health`)).json()
-    assert.equal(health.version, '0.2.0')
+    assert.equal(health.version, '0.3.0')
 
     const created = await (await fetch(`${base}/meetings`, {
       method: 'POST',
@@ -1213,4 +1228,831 @@ test('Pinyin homophone correction, dual-channel BM25 retrieval, STT hotword pass
   )
   assert.ok(seenUserPrompts[0].includes('已知专有名词：'))
   assert.ok(seenUserPrompts[0].includes('铸轧机'))
+})
+
+test('Proactive high-recall mode treats implicit leader statements as queries while filtering filler chatter', async () => {
+  const vocab = new Set(['铸轧机', '地勘', '产能', '报价'])
+
+  // 1) 默认 proactive 模式：不带问号的领导陈述句均应放行触发
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '二期产能跟一期好像有点变化' }], vocab).shouldCheck, true)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '地勘那边进展不太清楚' }], vocab).shouldCheck, true)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '把铸轧机报价和交期核一下' }], vocab).shouldCheck, true)
+  // 即使不命中本地词表（比如仅连远程知识库），>= 6 字的实质陈述句也放行
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '上个月安全生产费用支出偏高' }], new Set()).shouldCheck, true)
+
+  // 2) 纯寒暄/短应答/试音噪音仍被准确拦截
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 1200, text: '好的没问题' }], vocab).shouldCheck, false)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 1200, text: '谢谢大家' }], vocab).shouldCheck, false)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 1200, text: '嗯嗯' }], vocab).shouldCheck, false)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 1200, text: '喂，能听得到吗？' }], vocab).shouldCheck, false)
+
+  // 3) 保守 balanced 模式：纯陈述句不触发，显式问句正常触发
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '上个月安全生产费用支出偏高' }], vocab, { sensitivity: 'balanced' }).shouldCheck, false)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '二期产能到底是多少？' }], vocab, { sensitivity: 'balanced' }).shouldCheck, true)
+
+  // 4) 端到端 HTTP 验证：领导随口一句无问号陈述句也能自动出答案
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-meeting-proactive-'))
+  const store = new MeetingStore(dir)
+  store.updateSettings({ kbAssistCooldownSec: 1 })
+  const mockCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'sys', model: 'fast' }) }
+      if (name === 'speechToText') {
+        return {
+          snapshot: () => ({ providers: [{ id: 'mock', name: 'Mock', preparation: { phase: 'ready' } }], selection: null }),
+          resolve: (req) => ({ ...req, provider: { info: { id: 'mock' } } }),
+          transcribe: async () => ({ text: '刚才说那个交付周期我记不太清了', audioSeconds: 2, inferenceSeconds: 0.05 }),
+        }
+      }
+      if (name === 'llm') {
+        return {
+          listProviders: () => [{ id: 'sys', name: 'Sys' }],
+          listModels: async () => [{ provider: 'sys', id: 'fast', name: 'Fast' }],
+          prepareCall: async (cfg) => ({
+            config: cfg,
+            stream: async () => (async function* () {
+              yield { type: 'text-delta', text: '问题：设备交付周期是多久？\n答案：核心设备交付周期为 180 天。\n出处：R1' }
+            })(),
+          }),
+        }
+      }
+      return undefined
+    },
+  }
+  const routes = createMeetingRoutes(mockCtx, store, { getConnection: () => undefined })
+  const routeMap = new Map(routes.map((r) => [r.path, r.handler]))
+  const server = createServer((req, res) => {
+    const handler = routeMap.get(new URL(req.url || '/', 'http://127.0.0.1').pathname)
+    if (!handler) {
+      res.writeHead(404)
+      return res.end('not found')
+    }
+    handler(req, res)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/api/meeting-notes`
+
+  try {
+    const created = await (await fetch(`${base}/meetings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '周例会' }),
+    })).json()
+    const id = created.meeting.id
+    await fetch(`${base}/kb/upload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        meetingId: id,
+        files: [{
+          name: '技术合同.md',
+          mimeType: 'text/markdown',
+          contentBase64: Buffer.from('核心设备交付周期为 180 天，质保期 24 个月。', 'utf8').toString('base64'),
+        }],
+      }),
+    })
+    const wav = Buffer.from(encodeWav16k(new Float32Array(16000)))
+    await fetch(`${base}/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, audioBase64: wav.toString('base64'), startMs: 1000, endMs: 3000, autoSummarize: false }),
+    })
+    let detail
+    for (let i = 0; i < 40; i++) {
+      detail = (await (await fetch(`${base}/meetings/detail?id=${encodeURIComponent(id)}`)).json()).meeting
+      if (detail.assistCards.length === 1 && detail.assistCards[0].status === 'answered') break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.equal(detail.assistCards.length, 1)
+    assert.equal(detail.assistCards[0].status, 'answered')
+    assert.match(detail.assistCards[0].answer, /180 天/)
+
+    // 5) 验证暂停与结束会议后仍可续录本场（清空 endedAt 且保留时长、逐字稿与参考资料）
+    const paused = await (await fetch(`${base}/meetings/update`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id, status: 'paused', durationMs: 5500 }),
+    })).json()
+    assert.equal(paused.meeting.status, 'paused')
+    assert.equal(paused.meeting.durationMs, 5500)
+
+    const ended = await (await fetch(`${base}/meetings/update`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id, status: 'completed', durationMs: 6000 }),
+    })).json()
+    assert.equal(ended.meeting.status, 'completed')
+    assert.ok(ended.meeting.endedAt)
+
+    const resumed = await (await fetch(`${base}/meetings/update`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id, status: 'recording' }),
+    })).json()
+    assert.equal(resumed.meeting.status, 'recording')
+    assert.equal(resumed.meeting.endedAt, null)
+    assert.equal(resumed.meeting.durationMs, 6000)
+    assert.equal(resumed.meeting.segments.length, 1)
+    assert.equal(resumed.meeting.kbDocs.length, 1)
+  } finally {
+    server.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Dual remote KB parallel search, legacy migration, per-source key masking, and fault tolerance', async () => {
+  let failServerA = false
+  let seenUnknownAuth = ''
+  const serverA = createServer(async (req, res) => {
+    const auth = req.headers.authorization || ''
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    if (req.method === 'GET' && url.pathname === '/api/v1/kb/stats') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ document_count: 5 }))
+    }
+    if (failServerA) {
+      res.writeHead(500, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ error: 'simulated outage' }))
+    }
+    if (auth !== 'Bearer secret-key-AAAA') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ detail: 'Unauthorized' }))
+    }
+    for await (const _ of req) {}
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      hits: [{
+        knowledge_id: 'a1',
+        file_name: '设备参数表.pdf',
+        page: 2,
+        content: '主轧机电机额定功率为 450kW。',
+        score: 0.93,
+      }],
+    }))
+  })
+  const serverB = createServer(async (req, res) => {
+    const auth = req.headers.authorization || ''
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    if (req.method === 'GET' && url.pathname === '/api/v1/kb/stats') {
+      seenUnknownAuth = auth
+      if (auth !== 'Bearer secret-key-BBBB') {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ detail: 'Unauthorized' }))
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ document_count: 9 }))
+    }
+    if (auth !== 'Bearer secret-key-BBBB') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ detail: 'Unauthorized' }))
+    }
+    for await (const _ of req) {}
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      hits: [{
+        knowledge_id: 'b1',
+        file_name: '项目工期批复.pdf',
+        page: 1,
+        content: '环评批复计划于 2027年5月20日 前取得。',
+        score: 0.89,
+      }],
+    }))
+  })
+  await new Promise((r) => serverA.listen(0, '127.0.0.1', r))
+  await new Promise((r) => serverB.listen(0, '127.0.0.1', r))
+  const urlA = `http://127.0.0.1:${serverA.address().port}/api`
+  const urlB = `http://127.0.0.1:${serverB.address().port}/api`
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-meeting-dual-rkb-'))
+  try {
+    // 1) 验证旧单源 settings.json 自动平滑迁移为 remoteKbSources[0]
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+      remoteKbEnabled: true,
+      remoteKbUrl: urlA,
+      remoteKbApiKey: 'secret-key-AAAA',
+      remoteKbAuthHeader: 'Authorization',
+      remoteKbMode: 'hybrid',
+      remoteKbTopK: 4,
+    }), 'utf8')
+    const store = new MeetingStore(dir)
+    const migrated = store.getSettings()
+    assert.equal(migrated.remoteKbSources.length, 1)
+    assert.equal(migrated.remoteKbSources[0].id, 'rkb_default')
+    assert.equal(migrated.remoteKbSources[0].url, urlA)
+    assert.equal(migrated.remoteKbSources[0].apiKey, 'secret-key-AAAA')
+
+    // 2) 添加第二个源（库B），保留库A已有密钥，对外脱敏绝不泄露明文
+    const pub = store.updateSettings({
+      kbAssistCooldownSec: 1,
+      remoteKbSources: [
+        { id: 'rkb_default', name: '库A', enabled: true, url: urlA, authHeader: 'Authorization', mode: 'hybrid', topK: 4 },
+        { id: 'rkb_second', name: '库B', enabled: true, url: urlB, apiKey: 'secret-key-BBBB', authHeader: 'Authorization', mode: 'hybrid', topK: 4 },
+      ],
+    })
+    assert.equal(pub.remoteKbSources.length, 2)
+    assert.equal(pub.remoteKbSources[0].apiKey, undefined)
+    assert.equal(pub.remoteKbSources[0].hasKey, true)
+    assert.equal(pub.remoteKbSources[0].apiKeyHint, '****AAAA')
+    assert.equal(pub.remoteKbSources[1].apiKey, undefined)
+    assert.equal(pub.remoteKbSources[1].hasKey, true)
+    assert.equal(pub.remoteKbSources[1].apiKeyHint, '****BBBB')
+    assert.equal(pub.remoteKbEnabled, true)
+
+    // 3) 端到端并行命中库A + 库B，且库A 500 宕机时库B依然正常返回
+    let turn = 0
+    const msgs = ['主轧机电机功率和环评批复时间分别是什么？', '环评批复哪天取得？']
+    const mockCtx = {
+      get(name) {
+        if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'sys', model: 'fast' }) }
+        if (name === 'speechToText') {
+          return {
+            snapshot: () => ({ providers: [{ id: 'mock', name: 'Mock', preparation: { phase: 'ready' } }], selection: null }),
+            resolve: (req) => ({ ...req, provider: { info: { id: 'mock' } } }),
+            transcribe: async () => ({ text: msgs[Math.min(turn++, msgs.length - 1)], audioSeconds: 2, inferenceSeconds: 0.05 }),
+          }
+        }
+        if (name === 'llm') {
+          return {
+            listProviders: () => [{ id: 'sys', name: 'Sys' }],
+            listModels: async () => [{ provider: 'sys', id: 'fast', name: 'Fast' }],
+            prepareCall: async (cfg) => ({
+              config: cfg,
+              stream: async ({ messages }) => {
+                const prompt = messages[0].content[0].text
+                const both = prompt.includes('[库A]') && prompt.includes('[库B]')
+                const reply = both
+                  ? '问题：电机功率与环评时间？\n答案：功率 450kW，环评 2027年5月20日 前取得。\n出处：R1, R2'
+                  : '问题：环评时间？\n答案：环评批复计划 2027年5月20日 前取得。\n出处：R1'
+                return (async function* () {
+                  yield { type: 'text-delta', text: reply }
+                })()
+              },
+            }),
+          }
+        }
+        return undefined
+      },
+    }
+
+    const routes = createMeetingRoutes(mockCtx, store, { getConnection: () => undefined })
+    const routeMap = new Map(routes.map((r) => [r.path, r.handler]))
+    const hostServer = createServer((req, res) => {
+      const handler = routeMap.get(new URL(req.url || '/', 'http://127.0.0.1').pathname)
+      if (!handler) {
+        res.writeHead(404)
+        return res.end('not found')
+      }
+      handler(req, res)
+    })
+    await new Promise((r) => hostServer.listen(0, '127.0.0.1', r))
+    const base = `http://127.0.0.1:${hostServer.address().port}/api/meeting-notes`
+
+    try {
+      // 未保存新 sourceId 测试不应把库A的密钥发给库B URL
+      const unsavedTest = await (await fetch(`${base}/kb/test-remote-kb`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sourceId: 'rkb_brand_new', remoteKbUrl: urlB }),
+      })).json()
+      assert.equal(unsavedTest.ok, false)
+      assert.equal(seenUnknownAuth, '')
+
+      // 已保存库B测试应正常使用库B自身密钥且不回显
+      const savedBTest = await (await fetch(`${base}/kb/test-remote-kb`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sourceId: 'rkb_second' }),
+      })).json()
+      assert.equal(savedBTest.ok, true)
+      assert.ok(!JSON.stringify(savedBTest).includes('secret-key-BBBB'))
+
+      const created = await (await fetch(`${base}/meetings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: '双库并行会' }),
+      })).json()
+      const id = created.meeting.id
+      const wav = Buffer.from(encodeWav16k(new Float32Array(16000)))
+
+      await fetch(`${base}/transcribe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ meetingId: id, audioBase64: wav.toString('base64'), startMs: 1000, endMs: 3000, autoSummarize: false }),
+      })
+      let detail
+      for (let i = 0; i < 40; i++) {
+        detail = (await (await fetch(`${base}/meetings/detail?id=${encodeURIComponent(id)}`)).json()).meeting
+        if (detail.assistCards.length === 1 && detail.assistCards[0].status === 'answered') break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.equal(detail.assistCards[0].citations.length, 2)
+      assert.ok(detail.assistCards[0].citations.some((c) => c.sourceName === '库A' && c.docName === '设备参数表.pdf'))
+      assert.ok(detail.assistCards[0].citations.some((c) => c.sourceName === '库B' && c.docName === '项目工期批复.pdf'))
+
+      // 模拟库A宕机 500 -> 库B仍正常工作不崩溃
+      failServerA = true
+      const resilient = await searchMultipleRemoteKbs(store.getSettings().remoteKbSources, '环评批复')
+      assert.equal(resilient.activeCount, 2)
+      assert.equal(resilient.errors.length, 1)
+      assert.equal(resilient.errors[0].sourceName, '库A')
+      assert.equal(resilient.hits.length, 1)
+      assert.equal(resilient.hits[0].sourceName, '库B')
+
+      await new Promise((r) => setTimeout(r, 1050))
+      await fetch(`${base}/transcribe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ meetingId: id, audioBase64: wav.toString('base64'), startMs: 12000, endMs: 14000, autoSummarize: false }),
+      })
+      for (let i = 0; i < 40; i++) {
+        detail = (await (await fetch(`${base}/meetings/detail?id=${encodeURIComponent(id)}`)).json()).meeting
+        if (detail.assistCards.length === 2 && detail.assistCards.every((c) => c.status !== 'searching')) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const fallbackB = detail.assistCards.find((c) => c.question.includes('环评时间'))
+      assert.ok(fallbackB)
+      assert.equal(fallbackB.status, 'answered')
+      assert.equal(fallbackB.citations[0].sourceName, '库B')
+    } finally {
+      hostServer.close()
+    }
+  } finally {
+    serverA.close()
+    serverB.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Web search fallback runs only on KB miss, streams notice, cites clickable URLs, and masks API key', async () => {
+  let webCallCount = 0
+  const webServer = createServer(async (req, res) => {
+    webCallCount += 1
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const auth = req.headers.authorization || ''
+    if (auth !== 'Bearer web-secret-7777') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ error: 'Unauthorized' }))
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (url.pathname === '/bocha') {
+      return res.end(JSON.stringify({
+        data: {
+          webPages: {
+            value: [{
+              name: '铝材行业公开标准',
+              url: 'https://standards.example.org/aluminum-density',
+              summary: '工业纯铝在常温下的密度约为 2.7 g/cm³。',
+            }],
+          },
+        },
+      }))
+    }
+    const body = JSON.parse(raw || '{}')
+    res.end(JSON.stringify({
+      results: [{
+        title: '公开百科参考',
+        url: 'https://info.example.org/gb-standard',
+        snippet: `针对「${body.query || ''}」的公开资料：工业纯铝常温密度约为 2.7 g/cm³。`,
+      }],
+    }))
+  })
+  await new Promise((r) => webServer.listen(0, '127.0.0.1', r))
+  const webPort = webServer.address().port
+  const customWebUrl = `http://127.0.0.1:${webPort}/search`
+  const bochaWebUrl = `http://127.0.0.1:${webPort}/bocha`
+
+  // 校验 bocha 协议解析
+  const bochaRes = await searchWeb({
+    webSearchProvider: 'bocha',
+    webSearchUrl: bochaWebUrl,
+    webSearchApiKey: 'web-secret-7777',
+    webSearchTopK: 3,
+  }, '纯铝密度是多少')
+  assert.equal(bochaRes.engine, 'bocha')
+  assert.equal(bochaRes.hits[0].url, 'https://standards.example.org/aluminum-density')
+  webCallCount = 0
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-meeting-web-fallback-'))
+  const store = new MeetingStore(dir)
+  const pub = store.updateSettings({
+    kbAssistCooldownSec: 1,
+    webSearchEnabled: true,
+    webSearchProvider: 'custom',
+    webSearchUrl: customWebUrl,
+    webSearchApiKey: 'web-secret-7777',
+    webSearchTopK: 3,
+  })
+  assert.equal(pub.webSearchApiKey, undefined)
+  assert.equal(pub.webSearchHasKey, true)
+  assert.equal(pub.webSearchApiKeyHint, '****7777')
+
+  const sseEvents = []
+  const unsub = store.subscribe((ev) => sseEvents.push(ev))
+
+  const mockCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'sys', model: 'fast' }) }
+      if (name === 'llm') {
+        return {
+          listProviders: () => [{ id: 'sys', name: 'Sys' }],
+          listModels: async () => [{ provider: 'sys', id: 'fast', name: 'Fast' }],
+          prepareCall: async (cfg) => ({
+            config: cfg,
+            stream: async ({ system, messages }) => {
+              const prompt = messages[0].content[0].text
+              const afterQ = prompt.split('当前提问：')[1] || prompt
+              const currentQ = afterQ.split('参考资料片段：')[0] || afterQ
+              let reply
+              if (system.includes('公开互联网搜索')) {
+                reply = '问题：工业纯铝密度是多少？\n答案：工业纯铝在常温下的密度约为 2.7 g/cm³。\n出处：W1'
+              } else if (currentQ.includes('开工日期')) {
+                reply = '问题：开工日期是什么时候？\n答案：内部计划 2027年3月12日 进场开工。\n出处：R1'
+              } else {
+                reply = '问题：工业纯铝密度是多少？\n答案：资料库没有该资料\n出处：无'
+              }
+              return (async function* () {
+                yield { type: 'text-delta', text: reply }
+              })()
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+  }
+  const routes = createMeetingRoutes(mockCtx, store, { getConnection: () => undefined })
+  const routeMap = new Map(routes.map((r) => [r.path, r.handler]))
+  const hostServer = createServer((req, res) => {
+    const handler = routeMap.get(new URL(req.url || '/', 'http://127.0.0.1').pathname)
+    if (!handler) {
+      res.writeHead(404)
+      return res.end('not found')
+    }
+    handler(req, res)
+  })
+  await new Promise((r) => hostServer.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${hostServer.address().port}/api/meeting-notes`
+
+  try {
+    const created = await (await fetch(`${base}/meetings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '联网兜底测试会' }),
+    })).json()
+    const id = created.meeting.id
+
+    // A) 知识库命中内部文件 -> 联网搜索调用计数必须严格为 0
+    await fetch(`${base}/kb/upload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        meetingId: id,
+        files: [{
+          name: '内部计划.md',
+          mimeType: 'text/markdown',
+          contentBase64: Buffer.from('项目计划 2027年3月12日 进场开工。', 'utf8').toString('base64'),
+        }],
+      }),
+    })
+    const hitRes = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, query: '开工日期是什么时候？' }),
+    })).json()
+    assert.equal(hitRes.card.status, 'answered')
+    assert.equal(webCallCount, 0)
+
+    // B) 知识库未命中 -> 推送过渡提示 + 联网兜底返回 web_answered 与真实可点击 URL
+    const missRes = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, query: '工业纯铝密度是多少？' }),
+    })).json()
+    assert.equal(webCallCount, 1)
+    assert.equal(missRes.card.status, 'web_answered')
+    assert.match(missRes.card.answer, /2\.7 g\/cm³/)
+    assert.equal(missRes.card.citations.length, 1)
+    assert.equal(missRes.card.citations[0].source, 'web')
+    assert.equal(missRes.card.citations[0].url, 'https://info.example.org/gb-standard')
+    assert.ok(sseEvents.some((e) => e.type === 'assist-delta' && String(e.answer || '').includes('正在联网搜索')))
+
+    // C) 测试联网搜索路由（留空 Key 复用已存密钥，返回不泄露明文）
+    const testRes = await (await fetch(`${base}/kb/test-web-search`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ webSearchProvider: 'custom', webSearchUrl: customWebUrl }),
+    })).json()
+    assert.equal(testRes.ok, true)
+    assert.equal(testRes.engine, 'custom')
+    assert.ok(!JSON.stringify(testRes).includes('web-secret-7777'))
+    // D) 0 本地文档且 0 远程库时，开启联网兜底依然可直接联网回答
+    const emptyM = await (await fetch(`${base}/meetings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '纯联网测试会' }),
+    })).json()
+    const zeroDocRes = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: emptyM.meeting.id, query: '工业纯铝密度是多少？' }),
+    })).json()
+    assert.equal(zeroDocRes.card.status, 'web_answered')
+    assert.equal(zeroDocRes.card.citations[0].source, 'web')
+    assert.equal(webCallCount, 3)
+  } finally {
+    unsub()
+    hostServer.close()
+    webServer.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('LLM direct fallback (llm_only), web-miss-to-LLM cascade toggle, and DSH ctx.tools web_search discovery', async () => {
+  let emptyWebCalls = 0
+  const emptyWebServer = createServer(async (req, res) => {
+    emptyWebCalls += 1
+    for await (const _ of req) {}
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ results: [] }))
+  })
+  await new Promise((r) => emptyWebServer.listen(0, '127.0.0.1', r))
+  const emptyWebUrl = `http://127.0.0.1:${emptyWebServer.address().port}/search`
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-meeting-llm-fallback-'))
+  const store = new MeetingStore(dir)
+  const seenModels = []
+  const toolQueries = []
+  const mockCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'sys', model: 'local-small' }) }
+      if (name === 'tools') {
+        return {
+          list: () => [{
+            name: 'web_search',
+            parameters: { properties: { query: { type: 'string' }, limit: { type: 'number' } } },
+            execute: async (args) => {
+              toolQueries.push(args.query)
+              return JSON.stringify({
+                results: [{
+                  title: '国家标准查询',
+                  url: 'https://std.example.org/item-1',
+                  snippet: 'GB/T 示例标准规定了通用检测方法。',
+                }],
+              })
+            },
+          }],
+        }
+      }
+      if (name === 'llm') {
+        return {
+          listProviders: () => [{ id: 'sys', name: 'Sys' }, { id: 'cloud', name: 'Cloud' }],
+          listModels: async (pid) => (pid === 'cloud'
+            ? [{ provider: 'cloud', id: 'pro-model', name: 'Pro Model' }]
+            : [{ provider: 'sys', id: 'local-small', name: 'Local Small' }]),
+          prepareCall: async (cfg) => ({
+            config: cfg,
+            stream: async ({ system }) => {
+              seenModels.push(`${cfg.provider}/${cfg.model}`)
+              const reply = system.includes('基于自身通用知识')
+                ? '问题：GB/T 常用标准有什么作用？\n答案：用于规范行业检测与技术指标要求。'
+                : '问题：示例标准？\n答案：GB/T 示例标准规定了通用检测方法。\n出处：W1'
+              return (async function* () {
+                yield { type: 'text-delta', text: reply }
+              })()
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+  }
+
+  // 1) DSH ctx.tools (.list()) 自动发现与调用验证
+  assert.deepEqual(inspectDshSearchTools(mockCtx), ['web_search'])
+  const toolRes = await searchWeb({ webSearchProvider: 'auto', webSearchTopK: 3 }, '请问一下GB/T标准是什么？', { ctx: mockCtx })
+  assert.equal(toolRes.engine, 'dsh_tool')
+  assert.equal(toolRes.hits.length, 1)
+  assert.equal(toolRes.hits[0].url, 'https://std.example.org/item-1')
+  assert.ok(toolQueries[0] && !toolQueries[0].includes('请问'))
+
+  const routes = createMeetingRoutes(mockCtx, store, { getConnection: () => undefined })
+  const routeMap = new Map(routes.map((r) => [r.path, r.handler]))
+  const hostServer = createServer((req, res) => {
+    const handler = routeMap.get(new URL(req.url || '/', 'http://127.0.0.1').pathname)
+    if (!handler) {
+      res.writeHead(404)
+      return res.end('not found')
+    }
+    handler(req, res)
+  })
+  await new Promise((r) => hostServer.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${hostServer.address().port}/api/meeting-notes`
+
+  try {
+    const created = await (await fetch(`${base}/meetings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '大模型兜底测试' }),
+    })).json()
+    const id = created.meeting.id
+
+    // 2) llm_only 模式：0 外部搜索调用，直接走指定兜底大模型 cloud/pro-model
+    store.updateSettings({
+      webSearchEnabled: true,
+      webSearchProvider: 'llm_only',
+      webSearchModel: 'cloud/pro-model',
+      webSearchLlmFallback: true,
+      webSearchUrl: emptyWebUrl,
+    })
+    const llmOnlyRes = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, query: 'GB/T 常用标准有什么作用？' }),
+    })).json()
+    assert.equal(emptyWebCalls, 0)
+    assert.equal(llmOnlyRes.card.status, 'llm_answered')
+    assert.equal(llmOnlyRes.card.model, 'cloud/pro-model')
+    assert.ok(seenModels.includes('cloud/pro-model'))
+
+    const llmTestRes = await (await fetch(`${base}/kb/test-web-search`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ webSearchProvider: 'llm_only', webSearchModel: 'cloud/pro-model' }),
+    })).json()
+    assert.equal(llmTestRes.ok, true)
+    assert.equal(llmTestRes.engine, 'llm_only')
+    assert.match(llmTestRes.message, /cloud\/pro-model/)
+
+    // 3) 外部联网空结果 + webSearchLlmFallback: true -> 自动转 llm_answered
+    store.updateSettings({
+      webSearchProvider: 'custom',
+      webSearchUrl: emptyWebUrl,
+      webSearchLlmFallback: true,
+    })
+    const cascadeOn = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, query: '某冷门概念的定义' }),
+    })).json()
+    assert.equal(emptyWebCalls, 1)
+    assert.equal(cascadeOn.card.status, 'llm_answered')
+
+    // 4) 外部联网空结果 + webSearchLlmFallback: false -> 保持 not_found
+    store.updateSettings({
+      webSearchProvider: 'custom',
+      webSearchUrl: emptyWebUrl,
+      webSearchLlmFallback: false,
+    })
+    const cascadeOff = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, query: '另一个冷门概念' }),
+    })).json()
+    assert.equal(emptyWebCalls, 2)
+    assert.equal(cascadeOff.card.status, 'not_found')
+  } finally {
+    hostServer.close()
+    emptyWebServer.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Cordis-wrapped layers.global.tools web_search discovery, output.render Markdown links, plain-text fallback, and Stage-1 miss cascade', async () => {
+  let plainTextMode = false
+  const rawRegistry = {
+    layers: {
+      global: {
+        tools: new Map([
+          ['web_search', {
+            name: 'web_search',
+            parameters: { query: { type: 'string', required: true } },
+            output: {
+              render: (_args, value) => [{ type: 'text', text: value.rendered }],
+            },
+            execute: async (args) => {
+              if (plainTextMode) {
+                return { rendered: `公开市场汇总：针对「${args.query}」的近期现货参考区间约每吨 6.8 至 7.2 万元人民币（仅供参考）。` }
+              }
+              return {
+                rendered: [
+                  `- [示例行情网](https://market.example.org/metal-price) 近期 99.9A% 金属品种现货参考报价约 7.0 万元/吨。`,
+                ].join('\n'),
+              }
+            },
+          }],
+        ]),
+      },
+    },
+  }
+  const cordisProxy = new Proxy({}, {
+    get(_target, prop) {
+      if (prop === Symbol.for('cordis.original')) return rawRegistry
+      return undefined
+    },
+  })
+
+  const seenModels = []
+  const mockCtx = {
+    get(name) {
+      if (name === 'tools') return cordisProxy
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'local', model: 'small' }) }
+      if (name === 'llm') {
+        return {
+          prepareCall: async (cfg) => ({
+            config: cfg,
+            stream: async ({ system }) => {
+              seenModels.push(`${cfg.provider}/${cfg.model}`)
+              // 模拟一阶段返回「资料库中没有...未给出...」无引用句式，确认能触发二阶段联网
+              const reply = system.includes('公开互联网搜索')
+                ? '问题：近期金属现货价格是多少？\n答案：公开市场参考报价约 7.0 万元/吨。\n出处：W1'
+                : '问题：2026年12月份某金属价格是多少？\n答案：资料库中没有2026年12月份的具体价格数据，仅包含背景说明，未给出价格。\n出处：无'
+              return (async function* () {
+                yield { type: 'text-delta', text: reply }
+              })()
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+  }
+
+  // 1) Cordis 代理 + layers.global.tools 发现验证 + Markdown render 解析
+  assert.deepEqual(inspectDshSearchTools(mockCtx), ['web_search'])
+  const mdHits = await searchWeb({ webSearchProvider: 'auto' }, '金属现货价格（语音转写为“金属哥”）？', { ctx: mockCtx })
+  assert.equal(mdHits.engine, 'dsh_tool')
+  assert.equal(mdHits.hits.length, 1)
+  assert.equal(mdHits.hits[0].url, 'https://market.example.org/metal-price')
+
+  // 2) 端到端一阶段漏判修复 -> 自动级联 dsh_tool -> web_answered（使用指定 webSearchModel）
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-meeting-cordis-tools-'))
+  const store = new MeetingStore(dir)
+  store.updateSettings({
+    webSearchEnabled: true,
+    webSearchProvider: 'auto',
+    webSearchModel: 'cloud/search-summarizer',
+    webSearchLlmFallback: true,
+  })
+  const routes = createMeetingRoutes(mockCtx, store, { getConnection: () => undefined })
+  const routeMap = new Map(routes.map((r) => [r.path, r.handler]))
+  const hostServer = createServer((req, res) => {
+    const handler = routeMap.get(new URL(req.url || '/', 'http://127.0.0.1').pathname)
+    if (!handler) {
+      res.writeHead(404)
+      return res.end('not found')
+    }
+    handler(req, res)
+  })
+  await new Promise((r) => hostServer.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${hostServer.address().port}/api/meeting-notes`
+
+  try {
+    const created = await (await fetch(`${base}/meetings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '价格核查会' }),
+    })).json()
+    const id = created.meeting.id
+    await fetch(`${base}/kb/upload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        meetingId: id,
+        files: [{
+          name: '背景资料.md',
+          mimeType: 'text/markdown',
+          contentBase64: Buffer.from('项目可行性背景说明（无现货价格数据）。', 'utf8').toString('base64'),
+        }],
+      }),
+    })
+
+    const res1 = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, query: '2026年12月份某金属价格是多少？' }),
+    })).json()
+    assert.equal(res1.card.status, 'web_answered')
+    assert.equal(res1.card.model, 'cloud/search-summarizer')
+    assert.equal(res1.card.citations[0].source, 'web')
+    assert.equal(res1.card.citations[0].url, 'https://market.example.org/metal-price')
+    assert.ok(seenModels.includes('local/small'))
+    assert.ok(seenModels.includes('cloud/search-summarizer'))
+
+    // 3) 纯文本无 URL 返回兜底 -> 依然保留并产出 web_answered
+    plainTextMode = true
+    const res2 = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, query: '近期现货价格区间多少？' }),
+    })).json()
+    assert.equal(res2.card.status, 'web_answered')
+    assert.equal(res2.card.citations[0].source, 'web')
+    assert.equal(res2.card.citations[0].url, undefined)
+    assert.equal(res2.card.citations[0].docName, 'DSH 联网搜索结果')
+  } finally {
+    hostServer.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

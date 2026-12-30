@@ -114,6 +114,24 @@ export const meetingApi = {
       return { ok: false, message: `HTTP ${res.status}: ${text.slice(0, 120)}` }
     }
   },
+  async testWebSearch(payload) {
+    const res = await fetch(`${CLIENT_API_PREFIX}/kb/test-web-search`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload || {}),
+    })
+    const text = await res.text()
+    try {
+      return text ? JSON.parse(text) : { ok: false, message: `HTTP ${res.status}` }
+    } catch {
+      return { ok: false, message: `HTTP ${res.status}: ${text.slice(0, 120)}` }
+    }
+  },
   async testRemoteParser(payload) {
     const res = await fetch(`${CLIENT_API_PREFIX}/kb/test-remote-parser`, {
       method: 'POST',

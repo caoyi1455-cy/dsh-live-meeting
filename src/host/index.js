@@ -37,6 +37,7 @@ export function apply(ctx) {
     agentDefaultModel: undefined,
     workspaceRegistry: undefined,
     systemPrompt: undefined,
+    tools: undefined,
   }
 
   const scopedLookup = {
@@ -78,7 +79,9 @@ export function apply(ctx) {
     if (disposeTools) return
     try {
       const registry = safeGet(registryCtx, 'tools')
-      if (!registry || typeof registry.register !== 'function') return
+      if (!registry) return
+      services.tools = registry
+      if (typeof registry.register !== 'function') return
       const toolDisposers = buildMeetingTools(store).map((tool) => registry.register(tool))
       disposeTools = () => {
         for (const d of toolDisposers.splice(0)) {
@@ -99,6 +102,7 @@ export function apply(ctx) {
   }
 
   const unmountTools = () => {
+    services.tools = undefined
     try { disposePrompt?.() } catch {}
     disposePrompt = undefined
     try { disposeTools?.() } catch {}

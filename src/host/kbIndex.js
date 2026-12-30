@@ -34,6 +34,11 @@ const NOISE_QUESTION_PATTERNS = [
   /^(?:能?听(?:得到|得见|得清|得着|见|到)吗|有声音吗|声音正常吗|能?看到(?:屏幕)?吗|屏幕看到了吗|开始了吗|好了吗|可以了吗|在吗|对不对啊?|是吧|对吧|行不行啊?)[?？。！!\s]*$/i,
 ]
 
+// 仅过滤无实质业务信息的纯寒暄/极短应答（高召回模式下其余实质陈述句均放行检索）
+const FILLER_UTTERANCE_PATTERNS = [
+  /^(?:(?:嗯+|哦+|啊+|呃+|好[的呀啊吧]?|行[吧啊]?|明白[了呀]?|收到[了呀]?|没问题|可以[的啊]?|对对[对]?|是的[呀啊]?|没错|谢谢(?:大家)?|辛苦[了啦]?|不客气|没事|继续[吧]?|下一个|下一页|请讲|开始吧|散会[吧]?|再见|拜拜|大家(?:早上好|上午好|下午好|晚上好|好)|我们继续(?:看下一页|往下看)?|继续看下一页)[，,。！!？?\s]*)+$/i,
+]
+
 /**
  * 将文档按段落/换行分块（目标 ~650 字，上限 900 字，相邻块保留 ~100 字重叠）。
  * @param {string} docId
@@ -480,7 +485,7 @@ export function createKbSearchIndex(docs) {
 /**
  * 基于预构建索引执行汉字+拼音双通道 BM25 极速检索（k1=1.5, b=0.75）+ 精确数字/文件名加权。
  */
-export function searchKbIndex(index, queryText, { topK = 4, minScore = 0.45 } = {}) {
+export function searchKbIndex(index, queryText, { topK = 4, minScore = 0.25 } = {}) {
   const chunks = index?.chunks || []
   const N = chunks.length
   if (N === 0) return []
@@ -565,7 +570,7 @@ export function selectKbContextFromIndex(
     selected = chunks.map((chunk) => ({ chunk, score: 1 }))
     mode = 'full'
   } else {
-    selected = searchKbIndex(index, queryText, { topK, minScore: 0.45 })
+    selected = searchKbIndex(index, queryText, { topK, minScore: 0.25 })
     mode = 'bm25'
   }
 
@@ -642,9 +647,11 @@ export function selectKbContext(docs, queryText, { directLimitChars = 12_000, to
 /**
  * 一级本地零成本问句预筛：
  * 合并最近 8 秒内最多 3 句逐字稿（防 ASR 断句把问题切成两半），
- * 过滤纯试音/寒暄噪音，命中显式问句信号或资料核查意图+词表命中时放行。
+ * - `proactive`（默认高召回）：宁可多检索不漏检——仅过滤极短片、试音噪音与纯寒暄应答，
+ *   其余含问句、核查词、词表命中或长度 ≥ 6 字的实质发言均放行；
+ * - `balanced`（保守）：仅放行显式问句或核查意图+词表命中。
  */
-export function detectQuestionSignal(segments, kbVocab) {
+export function detectQuestionSignal(segments, kbVocab, { sensitivity = 'proactive' } = {}) {
   const list = Array.isArray(segments) ? segments : []
   if (list.length === 0) {
     return { shouldCheck: false, reason: 'empty', triggerText: '', latestSegment: null }
@@ -654,7 +661,7 @@ export function detectQuestionSignal(segments, kbVocab) {
   if (latestText.length < 4) {
     return { shouldCheck: false, reason: 'too-short', triggerText: latestText, latestSegment: latest }
   }
-  if (NOISE_QUESTION_PATTERNS.some((re) => re.test(latestText))) {
+  if (NOISE_QUESTION_PATTERNS.some((re) => re.test(latestText)) || FILLER_UTTERANCE_PATTERNS.some((re) => re.test(latestText))) {
     return { shouldCheck: false, reason: 'noise', triggerText: latestText, latestSegment: latest }
   }
 
@@ -669,7 +676,7 @@ export function detectQuestionSignal(segments, kbVocab) {
   }
   const triggerText = merged.filter(Boolean).join(' ')
 
-  if (NOISE_QUESTION_PATTERNS.some((re) => re.test(triggerText))) {
+  if (NOISE_QUESTION_PATTERNS.some((re) => re.test(triggerText)) || FILLER_UTTERANCE_PATTERNS.some((re) => re.test(triggerText))) {
     return { shouldCheck: false, reason: 'noise', triggerText, latestSegment: latest }
   }
 
@@ -687,12 +694,22 @@ export function detectQuestionSignal(segments, kbVocab) {
     }
   }
 
-  // 显式问句（长度 ≥ 5）放行；或资料核查意图 + 词表命中 ≥ 1 放行
   if (hasExplicitQuestion && latestText.length >= 5) {
     return { shouldCheck: true, reason: 'question', triggerText, latestSegment: latest, vocabHits }
   }
   if (hasLookupIntent && vocabHits >= 1) {
     return { shouldCheck: true, reason: 'lookup-intent', triggerText, latestSegment: latest, vocabHits }
+  }
+  if (sensitivity !== 'balanced') {
+    if (hasLookupIntent) {
+      return { shouldCheck: true, reason: 'proactive-lookup', triggerText, latestSegment: latest, vocabHits }
+    }
+    if (vocabHits >= 1) {
+      return { shouldCheck: true, reason: 'proactive-vocab', triggerText, latestSegment: latest, vocabHits }
+    }
+    if (latestText.length >= 6) {
+      return { shouldCheck: true, reason: 'proactive-statement', triggerText, latestSegment: latest, vocabHits }
+    }
   }
   return { shouldCheck: false, reason: 'no-signal', triggerText, latestSegment: latest, vocabHits }
 }

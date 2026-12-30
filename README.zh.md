@@ -4,7 +4,7 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-live-meeting)](https://www.npmjs.com/package/dsh-live-meeting)
 [![awesome · DSH plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com/p/caoyi1455-cy/dsh-live-meeting/)
-[![release](https://img.shields.io/github/v/release/caoyi1455-cy/dsh-live-meeting)](https://github.com/caoyi1455-cy/dsh-live-meeting/releases/tag/v0.2.0)
+[![release](https://img.shields.io/github/v/release/caoyi1455-cy/dsh-live-meeting)](https://github.com/caoyi1455-cy/dsh-live-meeting/releases/tag/v0.3.0)
 [![license](https://img.shields.io/github/license/caoyi1455-cy/dsh-live-meeting)](LICENSE)
 
 <p align="center">
@@ -16,6 +16,23 @@
 - **零第三方运行时依赖**：预构建 Host ESM 与 Client 模块包，无原生编译脚本，开箱即装。
 - **无需另购第三方语音服务**：直接复用 DSH 内置 `ctx.speechToText`（支持 **免费离线本地 `sensevoice-local`** 或低成本云端 **`deepseek-asr`**），摘要与会议助手直接调用你在 DSH 中配置的任意大模型。
 - **原生融入界面**：通过官方 `sidebar.panellist` 与 `main` 插槽挂载，自动适配明暗主题与中英文界面。
+
+## v0.3.0 核心升级亮点
+
+- **多路远程服务器知识库 API 并行检索（最多 6 路并发）**：
+  - 支持自由增删多个独立远程知识库 API，每个库单独配置名称、开关、地址、API Key（本机 `0600` 权限存储，绝不回显明文）、检索模式、`Top-K` 及独立「测试连接」按钮；
+  - 后端使用 `Promise.allSettled` 并发查询并轮询交错合并各库 Top 命中，总耗时只取决于最慢单路，单路宕机/超时绝不阻塞其余库；
+  - 每条出处标注对应库名微标，旧版单源配置自动无痛迁移。
+- **知识库未命中三层智能兜底（真联网 + 任意大模型）**：
+  - 两阶段零拖慢流水线：先查本地资料与全部远程库，命中直接返回；未命中时优先尝试已配搜索 API（博查 / Tavily / Serper / SearXNG / 自定义）→ 自动解包并探测 DeepSeek Harness 宿主内置 `web_search` 工具（兼容 `layers.global.tools`）→ 开放百科/即时问答接口；
+  - 联网仍未命中时，自动切换你在设置中自由指定的**兜底大模型**（也可直接选「大模型直接兜底」极速直答）；
+  - **三态视觉严格区分内部口径与外部参考**：内部库翠绿 **`答`**、联网结果天蓝 **`网`**（带可点击外链或摘要）、AI 通用知识蓝紫 **`AI`**（标注模型名，绝不伪造链接）。
+- **暂停 / 继续录音 & 结束后续录本场**：
+  - 录音胶囊新增琥珀色 **`暂停录音`** 与 **`继续录音`** 按钮，中场休息随时暂停不占音轨；
+  - 休眠/重载导致音轨失效时自动无缝重建继续录制；已结束会议也支持点击 **`继续本场录音`**，保留完整时长、逐字稿与参考资料。
+- **高召回积极提问检测（Proactive，默认开启）& 防丢保护**：
+  - 开会时领导常以陈述句随口提及事项——高召回模式将实质发言均视为隐含核查自动检索，同时精准拦截麦克风试音与寒暄；
+  - 设置页新增后端版本能力校验、「已保存 X 个 · 启用 Y 个」状态徽章与防覆盖保护，杜绝未重启宿主时误丢配置。
 
 ## v0.2.0 核心升级亮点
 
@@ -63,7 +80,7 @@
 2. **安装**：
    - **推荐方式（GitHub Release 预构建包，免编译）**：
      ```bash
-     dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.2.0/dsh-live-meeting-0.2.0.tgz
+     dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.3.0/dsh-live-meeting-0.3.0.tgz
      ```
    - **通过 npm 安装**（若刚发布新版尚未同步至 npm，请优先使用上方 GitHub Release 预构建包）：
      ```bash

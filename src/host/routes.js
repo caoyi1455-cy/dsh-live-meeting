@@ -6,7 +6,10 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { isTrustedRequest } from './auth.js'
 import {
   KB_NOT_FOUND_TEXT,
+  KB_WEB_NOT_FOUND_TEXT,
+  answerFromLlmKnowledge,
   answerFromMeetingKb,
+  answerFromWebResults,
   askAboutMeeting,
   generateFinalMinutes,
   generateLiveSummary,
@@ -25,7 +28,8 @@ import {
   selectKbContextFromIndex,
 } from './kbIndex.js'
 import { parseDocument, testRemoteParser } from './kbParser.js'
-import { searchRemoteKb, testRemoteKb } from './remoteKb.js'
+import { searchMultipleRemoteKbs, testRemoteKb } from './remoteKb.js'
+import { searchWeb, testWebSearch } from './webSearch.js'
 import { getSttStatus, prepareSttProvider, transcribeAudioChunk } from './stt.js'
 import { applyGlossary, parseGlossaryRules } from '../shared/glossary.js'
 import { renderMeetingMarkdown, renderMeetingSrt } from '../shared/format.js'
@@ -129,14 +133,35 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
     return merged.slice(0, 40)
   }
 
-  const isRemoteKbActive = (settings, meeting) => Boolean(
-    settings?.remoteKbEnabled
-    && String(settings?.remoteKbUrl || '').trim()
-    && meeting?.remoteKbEnabled !== false,
+  const getActiveRemoteKbSources = (settings, meeting) => {
+    if (meeting?.remoteKbEnabled === false) return []
+    const list = Array.isArray(settings?.remoteKbSources) ? settings.remoteKbSources : []
+    const active = list.filter((s) => s && s.enabled !== false && String(s.url || '').trim())
+    if (active.length > 0) return active
+    if (settings?.remoteKbEnabled && String(settings?.remoteKbUrl || '').trim()) {
+      return [{
+        id: 'rkb_default',
+        name: '远程知识库 1',
+        enabled: true,
+        url: String(settings.remoteKbUrl).trim(),
+        apiKey: settings.remoteKbApiKey || '',
+        authHeader: settings.remoteKbAuthHeader || 'Authorization',
+        mode: settings.remoteKbMode || 'hybrid',
+        topK: settings.remoteKbTopK || 5,
+      }]
+    }
+    return []
+  }
+
+  const isRemoteKbActive = (settings, meeting) => getActiveRemoteKbSources(settings, meeting).length > 0
+
+  const isWebSearchActive = (settings, meeting) => Boolean(
+    settings?.webSearchEnabled && meeting?.webSearchEnabled !== false,
   )
 
   const collectRemoteKbHits = async (settings, meeting, queryText, kbIndex, signal) => {
-    if (!isRemoteKbActive(settings, meeting)) return { hits: [], skipLocal: false, error: '' }
+    const activeSources = getActiveRemoteKbSources(settings, meeting)
+    if (activeSources.length === 0) return { hits: [], skipLocal: false, error: '', errors: [] }
     const priority = settings.remoteKbPriority || 'merge'
     const hasLocalChunks = (kbIndex?.chunks || []).length > 0
 
@@ -148,21 +173,19 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       })
       const strongLocal = (probe.mode === 'full' && probe.refs.length > 0)
         || (probe.refs.length > 0 && (probe.refs[0].score || 0) >= 2.0)
-      if (strongLocal) return { hits: [], skipLocal: false, error: '' }
+      if (strongLocal) return { hits: [], skipLocal: false, error: '', errors: [] }
     }
 
-    try {
-      const hits = await searchRemoteKb(settings, queryText, {
-        topK: settings.remoteKbTopK,
-        mode: settings.remoteKbMode,
-      }, signal)
-      return { hits, skipLocal: priority === 'remote_only', error: '' }
-    } catch (err) {
-      return {
-        hits: [],
-        skipLocal: priority === 'remote_only',
-        error: err instanceof Error ? err.message : String(err),
-      }
+    const res = await searchMultipleRemoteKbs(activeSources, queryText, {
+      topK: settings.remoteKbTopK,
+      mode: settings.remoteKbMode,
+    }, signal)
+    const errSummary = res.errors.map((e) => `${e.sourceName}: ${e.error}`).join('；')
+    return {
+      hits: res.hits,
+      skipLocal: priority === 'remote_only',
+      error: res.hits.length === 0 && errSummary ? errSummary : '',
+      errors: res.errors,
     }
   }
 
@@ -180,9 +203,9 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
     store.emit({ type: 'assist-started', meetingId: meeting.id, cardId: pendingCard.id, triggerText })
 
     let lastDeltaSentAt = 0
-    const emitDelta = (draft) => {
+    const emitDelta = (draft, force = false) => {
       const now = Date.now()
-      if (now - lastDeltaSentAt < 45) return
+      if (!force && now - lastDeltaSentAt < 45) return
       lastDeltaSentAt = now
       store.emit({
         type: 'assist-delta',
@@ -195,10 +218,12 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
     }
 
     try {
+      const stageStartAt = Date.now()
       const effectiveSettings = settings || store.getSettings()
+      const webEnabled = isWebSearchActive(effectiveSettings, meeting)
       const domainTerms = getMeetingDomainTerms(meeting, effectiveSettings, { index: kbIndex })
       const remoteRes = await collectRemoteKbHits(effectiveSettings, meeting, triggerText, kbIndex, signal)
-      if (remoteRes.error && remoteRes.skipLocal && (!kbIndex || (kbIndex.chunks || []).length === 0)) {
+      if (remoteRes.error && remoteRes.skipLocal && (!kbIndex || (kbIndex.chunks || []).length === 0) && !webEnabled) {
         const updatedWrap = store.updateAssistCard(meeting.id, pendingCard.id, {
           status: 'not_found',
           answer: `远程知识库暂不可用：${remoteRes.error}`,
@@ -227,6 +252,119 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
         store.deleteAssistCard(meeting.id, pendingCard.id)
         return { skipped: true, answered: false, card: null, meeting: store.getMeeting(meeting.id) }
       }
+
+      // 第二阶段：仅在知识库未命中且开启了联网/大模型兜底时触发，绝不拖慢内部库命中
+      if ((result.status || 'not_found') === 'not_found' && webEnabled) {
+        const webQuery = result.question || triggerText
+        const fallbackModelRoute = effectiveSettings.webSearchModel || modelRoute
+        const llmFallbackOn = effectiveSettings.webSearchLlmFallback !== false
+
+        const runLlmFallback = async (noticeText) => {
+          emitDelta({
+            question: webQuery,
+            answer: noticeText,
+            latencyMs: Date.now() - stageStartAt,
+          }, true)
+          const llmOut = await answerFromLlmKnowledge(
+            ctx,
+            meeting,
+            {
+              triggerText,
+              question: webQuery,
+              offsetMs,
+              speaker,
+              mode,
+              modelRoute: fallbackModelRoute,
+              onDelta: emitDelta,
+              domainTerms,
+            },
+            signal,
+          )
+          const llmWrap = store.updateAssistCard(meeting.id, pendingCard.id, {
+            status: llmOut.status || 'not_found',
+            question: llmOut.question || webQuery,
+            answer: llmOut.answer || KB_WEB_NOT_FOUND_TEXT,
+            confidence: llmOut.confidence || 'low',
+            model: llmOut.model || '',
+            latencyMs: Date.now() - stageStartAt,
+            citations: [],
+          })
+          return {
+            skipped: false,
+            answered: true,
+            card: llmWrap?.card || pendingCard,
+            meeting: llmWrap?.meeting || store.getMeeting(meeting.id),
+          }
+        }
+
+        if (effectiveSettings.webSearchProvider === 'llm_only') {
+          return await runLlmFallback('知识库未命中，正在调用大模型参考回答...')
+        }
+
+        emitDelta({
+          question: webQuery,
+          answer: '知识库未命中，正在联网搜索...',
+          latencyMs: Date.now() - stageStartAt,
+        }, true)
+        const webRes = await searchWeb(effectiveSettings, webQuery, {
+          ctx,
+          topK: effectiveSettings.webSearchTopK,
+        }, signal)
+        if (webRes.hits.length > 0) {
+          const webOut = await answerFromWebResults(
+            ctx,
+            meeting,
+            webRes.hits,
+            {
+              triggerText,
+              question: webQuery,
+              offsetMs,
+              speaker,
+              mode,
+              modelRoute: fallbackModelRoute,
+              onDelta: emitDelta,
+              domainTerms,
+            },
+            signal,
+          )
+          if (webOut.status === 'web_answered') {
+            const updatedWrap = store.updateAssistCard(meeting.id, pendingCard.id, {
+              status: 'web_answered',
+              question: webOut.question || webQuery,
+              answer: webOut.answer || KB_WEB_NOT_FOUND_TEXT,
+              confidence: webOut.confidence || 'medium',
+              model: webOut.model || '',
+              latencyMs: Date.now() - stageStartAt,
+              citations: webOut.citations || [],
+            })
+            return {
+              skipped: false,
+              answered: true,
+              card: updatedWrap?.card || pendingCard,
+              meeting: updatedWrap?.meeting || store.getMeeting(meeting.id),
+            }
+          }
+        }
+        if (llmFallbackOn) {
+          return await runLlmFallback('联网未直接命中，正由大模型生成参考回答...')
+        }
+        const missWrap = store.updateAssistCard(meeting.id, pendingCard.id, {
+          status: 'not_found',
+          question: webQuery,
+          answer: KB_WEB_NOT_FOUND_TEXT,
+          confidence: 'low',
+          model: webRes.engine || '',
+          latencyMs: Date.now() - stageStartAt,
+          citations: [],
+        })
+        return {
+          skipped: false,
+          answered: true,
+          card: missWrap?.card || pendingCard,
+          meeting: missWrap?.meeting || store.getMeeting(meeting.id),
+        }
+      }
+
       const updatedWrap = store.updateAssistCard(meeting.id, pendingCard.id, {
         status: result.status || 'not_found',
         question: result.question || triggerText,
@@ -261,11 +399,11 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
   const triggerAutoKbAssistIfDue = (meeting, latestSegment) => {
     if (!meeting) return
     const activeCount = assistInFlightCount.get(meeting.id) || 0
-    if (activeCount >= 2) return
+    if (activeCount >= 3) return
     const settings = store.getSettings()
     if (settings.autoKbAssist === false) return
     if (meeting.kbAssistEnabled === false) return
-    if (!resolveEffectiveModel(ctx, settings.model)) return
+    if (!resolveEffectiveModel(ctx, settings.model) && !resolveEffectiveModel(ctx, settings.webSearchModel)) return
 
     const cooldownMs = Math.max(1, Number(settings.kbAssistCooldownSec) || 2) * 1000
     const lastTs = assistLastAt.get(meeting.id) || 0
@@ -273,12 +411,14 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
 
     const hasLocalDocs = Array.isArray(meeting.kbDocs) && meeting.kbDocs.length > 0
     const hasRemoteKb = isRemoteKbActive(settings, meeting)
+    const hasWebSearch = isWebSearchActive(settings, meeting)
     const bundle = hasLocalDocs ? getCachedKbBundle(meeting.id) : { index: createKbSearchIndex([]) }
-    const sig = detectQuestionSignal(meeting.segments || [], bundle.index.vocab)
+    const sensitivity = settings.kbAssistSensitivity === 'balanced' ? 'balanced' : 'proactive'
+    const sig = detectQuestionSignal(meeting.segments || [], bundle.index.vocab, { sensitivity })
     if (!sig.shouldCheck) return
 
-    const recent = (assistRecentQueries.get(meeting.id) || []).filter((r) => Date.now() - r.at < 40_000)
-    if (isDuplicateQuery(sig.triggerText, recent, 25_000, 0.65)) return
+    const recent = (assistRecentQueries.get(meeting.id) || []).filter((r) => Date.now() - r.at < 30_000)
+    if (isDuplicateQuery(sig.triggerText, recent, 15_000, 0.72)) return
 
     assistLastAt.set(meeting.id, Date.now())
     recent.push({ text: sig.triggerText, at: Date.now() })
@@ -287,7 +427,7 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
     // 0ms 立即在「会议助手」中列出问题占位卡并异步流式出答
     const offsetMs = latestSegment?.startMs ?? sig.latestSegment?.startMs ?? meeting.durationMs ?? 0
     const speaker = latestSegment?.speaker || sig.latestSegment?.speaker || ''
-    if ((!hasLocalDocs || (bundle.index.chunks || []).length === 0) && !hasRemoteKb) {
+    if ((!hasLocalDocs || (bundle.index.chunks || []).length === 0) && !hasRemoteKb && !hasWebSearch) {
       store.appendAssistCard(meeting.id, {
         status: 'not_found',
         question: sig.triggerText.slice(0, 160),
@@ -376,7 +516,7 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       path: `${API_PREFIX}/health`,
       handler: (req, res) => {
         if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'Method not allowed' })
-        sendJson(res, 200, { ok: true, plugin: 'dsh-live-meeting', version: '0.2.0' })
+        sendJson(res, 200, { ok: true, plugin: 'dsh-live-meeting', version: '0.3.0' })
       },
     },
 
@@ -386,6 +526,7 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       const models = await listAvailableModels(ctx)
       sendJson(res, 200, {
         ok: true,
+        capabilities: { multiRemoteKb: true, webSearch: true },
         meetings: store.listMeetings(),
         settings: store.getPublicSettings(),
         packs: store.listPacks(),
@@ -468,6 +609,8 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
         meeting.status = body.status
         if (body.status === 'completed' && !meeting.endedAt) {
           meeting.endedAt = new Date().toISOString()
+        } else if (body.status === 'recording') {
+          meeting.endedAt = null
         }
       }
       if (typeof body.durationMs === 'number' && Number.isFinite(body.durationMs)) {
@@ -481,6 +624,9 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       }
       if (typeof body.remoteKbEnabled === 'boolean') {
         meeting.remoteKbEnabled = body.remoteKbEnabled
+      }
+      if (typeof body.webSearchEnabled === 'boolean') {
+        meeting.webSearchEnabled = body.webSearchEnabled
       }
       const saved = store.saveMeeting(meeting)
       sendJson(res, 200, { ok: true, meeting: saved })
@@ -716,12 +862,14 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       const kbData = kbBundle ? kbBundle.kbData : store.getMeetingKb(meeting.id)
       const domainTerms = getMeetingDomainTerms(meeting, settings, kbBundle)
       let remoteHits = []
-      if (isRemoteKbActive(settings, meeting)) {
+      const activeRemoteSources = getActiveRemoteKbSources(settings, meeting)
+      if (activeRemoteSources.length > 0) {
         try {
-          remoteHits = await searchRemoteKb(settings, body.question, {
+          const rRes = await searchMultipleRemoteKbs(activeRemoteSources, body.question, {
             topK: settings.remoteKbTopK,
             mode: settings.remoteKbMode,
           }, signal)
+          remoteHits = rRes.hits
         } catch {
           remoteHits = []
         }
@@ -821,8 +969,9 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
 
       const settings = store.getSettings()
       const hasRemoteKb = isRemoteKbActive(settings, meeting)
+      const hasWebSearch = isWebSearchActive(settings, meeting)
       const bundle = getCachedKbBundle(meeting.id)
-      if ((!bundle.index || (bundle.index.chunks || []).length === 0) && !hasRemoteKb) {
+      if ((!bundle.index || (bundle.index.chunks || []).length === 0) && !hasRemoteKb && !hasWebSearch) {
         const { meeting: updated, card } = store.appendAssistCard(meeting.id, {
           status: 'not_found',
           question: queryText.slice(0, 160),
@@ -877,21 +1026,62 @@ export function createMeetingRoutes(ctx, store, { getConnection }) {
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method not allowed' })
       const body = await readJsonBody(req)
       const saved = store.getSettings()
+      const savedSources = Array.isArray(saved.remoteKbSources) ? saved.remoteKbSources : []
+      const hasSourceId = typeof body.sourceId === 'string' && body.sourceId.trim().length > 0
+      const matchedSource = hasSourceId
+        ? savedSources.find((s) => s.id === body.sourceId.trim())
+        : savedSources[0]
+      const fallbackKey = hasSourceId
+        ? (matchedSource ? (matchedSource.apiKey || '') : '')
+        : (matchedSource ? (matchedSource.apiKey || '') : saved.remoteKbApiKey)
       const merged = {
         remoteKbUrl: typeof body.remoteKbUrl === 'string' && body.remoteKbUrl.trim()
           ? body.remoteKbUrl.trim()
-          : saved.remoteKbUrl,
+          : (matchedSource?.url || (hasSourceId ? '' : saved.remoteKbUrl)),
         remoteKbAuthHeader: typeof body.remoteKbAuthHeader === 'string' && body.remoteKbAuthHeader.trim()
           ? body.remoteKbAuthHeader.trim()
-          : saved.remoteKbAuthHeader,
+          : (matchedSource?.authHeader || saved.remoteKbAuthHeader),
         remoteKbMode: typeof body.remoteKbMode === 'string' && body.remoteKbMode.trim()
           ? body.remoteKbMode.trim()
-          : saved.remoteKbMode,
-        remoteKbApiKey: typeof body.remoteKbApiKey === 'string' && body.remoteKbApiKey.trim()
-          ? body.remoteKbApiKey.trim()
-          : saved.remoteKbApiKey,
+          : (matchedSource?.mode || saved.remoteKbMode),
+        remoteKbApiKey: body.clearApiKey === true
+          ? ''
+          : (typeof body.remoteKbApiKey === 'string' && body.remoteKbApiKey.trim()
+              ? body.remoteKbApiKey.trim()
+              : fallbackKey),
       }
       const result = await testRemoteKb(merged, requestAbortSignal(req))
+      sendJson(res, 200, result)
+    }),
+
+    route('/kb/test-web-search', async (req, res) => {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method not allowed' })
+      const body = await readJsonBody(req)
+      const saved = store.getSettings()
+      const resolvedRoute = typeof body.webSearchModel === 'string' && body.webSearchModel.trim()
+        ? body.webSearchModel.trim()
+        : (saved.webSearchModel || saved.model)
+      const effSel = resolveEffectiveModel(ctx, resolvedRoute)
+      const effectiveModel = effSel ? `${effSel.provider}/${effSel.model}` : ''
+      const merged = {
+        webSearchProvider: typeof body.webSearchProvider === 'string' && body.webSearchProvider.trim()
+          ? body.webSearchProvider.trim().toLowerCase()
+          : saved.webSearchProvider,
+        webSearchUrl: typeof body.webSearchUrl === 'string'
+          ? body.webSearchUrl.trim()
+          : saved.webSearchUrl,
+        webSearchTopK: Number.isFinite(Number(body.webSearchTopK))
+          ? Number(body.webSearchTopK)
+          : saved.webSearchTopK,
+        webSearchLlmFallback: typeof body.webSearchLlmFallback === 'boolean'
+          ? body.webSearchLlmFallback
+          : saved.webSearchLlmFallback,
+        webSearchApiKey: typeof body.webSearchApiKey === 'string' && body.webSearchApiKey.trim()
+          ? body.webSearchApiKey.trim()
+          : (body.clearWebSearchApiKey ? '' : saved.webSearchApiKey),
+        testQuery: typeof body.testQuery === 'string' ? body.testQuery.trim() : '',
+      }
+      const result = await testWebSearch(merged, { ctx, effectiveModel }, requestAbortSignal(req))
       sendJson(res, 200, result)
     }),
 

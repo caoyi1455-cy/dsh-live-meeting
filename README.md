@@ -4,7 +4,7 @@ English | [简体中文](README.zh.md)
 
 [![npm](https://img.shields.io/npm/v/dsh-live-meeting)](https://www.npmjs.com/package/dsh-live-meeting)
 [![awesome · DSH plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com/p/caoyi1455-cy/dsh-live-meeting/)
-[![release](https://img.shields.io/github/v/release/caoyi1455-cy/dsh-live-meeting)](https://github.com/caoyi1455-cy/dsh-live-meeting/releases/tag/v0.2.0)
+[![release](https://img.shields.io/github/v/release/caoyi1455-cy/dsh-live-meeting)](https://github.com/caoyi1455-cy/dsh-live-meeting/releases/tag/v0.3.0)
 [![license](https://img.shields.io/github/license/caoyi1455-cy/dsh-live-meeting)](LICENSE)
 
 <p align="center">
@@ -16,6 +16,21 @@ A real-time AI meeting recorder and Meeting Assistant plugin for **DeepSeek Harn
 - **Zero external runtime dependencies** — prebuilt ESM Host entry + DSH client module bundle; installs cleanly with no native build scripts.
 - **No extra subscription required** — directly uses DSH's built-in `ctx.speechToText` (supports **free offline `sensevoice-local`** or low-cost **`deepseek-asr`**) and lets you pick any LLM configured in DeepSeek Harness.
 - **Native sidebar panel** — mounts through DSH's official `sidebar.panellist` and `main` slots, adapting automatically to light/dark themes and Chinese/English locales.
+
+## What's New in v0.3.0
+
+- **Parallel Multi-Remote Knowledge Base Search (Up to 6 APIs)**:
+  - Add, remove, enable, and test multiple independent remote KB endpoints — each with its own name, URL, API key (`0600` local storage, strictly masked), auth header, mode, and `Top-K`;
+  - Queries all active sources concurrently via `Promise.allSettled` with round-robin interleaved merging and full single-source fault tolerance; automatically migrates legacy single-source configs and tags citations by source name.
+- **3-Tier Fallback on KB Miss (Web Search + Any DSH Model)**:
+  - Zero latency impact on internal KB hits. When internal KBs miss (including no-citation `"not mentioned"` phrasings), automatically cascades through configured search APIs (Bocha / Tavily / Serper / SearXNG / Custom) → DSH's built-in `web_search` tool (discovered from Cordis-wrapped `layers.global.tools`) → free open APIs, and finally any user-selected **Fallback AI Model** (or pick **AI Model Direct Fallback** for instant broad-knowledge answers);
+  - Strict 3-state visual separation: emerald **`A`** (internal docs/KBs), sky-blue **`W`** (web reference with clickable URLs or snippets), and indigo **`AI`** (model general knowledge, never fabricates URLs).
+- **Pause / Resume & Continue Current Meeting**:
+  - Added **Pause** / **Resume** buttons right inside the recording pill dock; automatically rebuilds the microphone stream if paused across sleep/reload;
+  - Completed meetings can now click **Continue Recording** while keeping duration, transcripts, notes, and reference docs intact.
+- **Proactive High-Recall Detection & Outdated-Host Guard**:
+  - Treats substantive implicit leader statements as queries by default (while filtering mic-check/chatter noise), with an optional `Balanced` mode in Settings;
+  - Adds `/bootstrap` capability checks, saved/enabled source counts, and anti-overwrite protection so edits are never silently lost if the host hasn't been restarted.
 
 ## What's New in v0.2.0
 
@@ -61,7 +76,7 @@ A real-time AI meeting recorder and Meeting Assistant plugin for **DeepSeek Harn
 2. **Install**:
    - **Recommended (prebuilt GitHub Release tarball, no build scripts needed)**:
      ```bash
-     dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.2.0/dsh-live-meeting-0.2.0.tgz
+     dsh plugin --profile web add https://github.com/caoyi1455-cy/dsh-live-meeting/releases/download/v0.3.0/dsh-live-meeting-0.3.0.tgz
      ```
    - **Via npm** (use the GitHub Release tarball above if a fresh release has not yet synced to npm):
      ```bash

@@ -104,6 +104,16 @@ function KbCloudIcon() {
   )
 }
 
+function KbWebIcon() {
+  return h('svg', {
+    width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none',
+    stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
+  },
+    h('circle', { cx: 8, cy: 8, r: 5.6 }),
+    h('path', { d: 'M2.6 8h10.8M8 2.4c1.6 1.7 1.6 9.5 0 11.2M8 2.4c-1.6 1.7-1.6 9.5 0 11.2' }),
+  )
+}
+
 export function KbAssistantPane({
   activeMeeting,
   setActiveMeeting,
@@ -135,10 +145,23 @@ export function KbAssistantPane({
   const kbDocs = activeMeeting?.kbDocs || []
   const assistCards = activeMeeting?.assistCards || []
   const autoEnabled = activeMeeting ? activeMeeting.kbAssistEnabled !== false : true
-  const remoteKbConfigured = Boolean(settings?.remoteKbEnabled && String(settings?.remoteKbUrl || '').trim())
+  const enabledRemoteSources = Array.isArray(settings?.remoteKbSources) && settings.remoteKbSources.length > 0
+    ? settings.remoteKbSources.filter((s) => s && s.enabled !== false && String(s.url || '').trim())
+    : (settings?.remoteKbEnabled && String(settings?.remoteKbUrl || '').trim()
+        ? [{ id: 'rkb_default', name: t('kb.remoteConnected'), url: settings.remoteKbUrl }]
+        : [])
+  const remoteKbConfigured = enabledRemoteSources.length > 0
   const remoteKbMeetingOn = remoteKbConfigured && (!activeMeeting || activeMeeting.remoteKbEnabled !== false)
-  const hasAnySource = kbDocs.length > 0 || remoteKbMeetingOn
-  const showUploadArea = docsOpen || (!remoteKbMeetingOn && kbDocs.length === 0)
+  const remoteKbCountLabel = enabledRemoteSources.length > 1
+    ? `${t('kb.remoteConnected')} (${enabledRemoteSources.length})`
+    : t('kb.remoteConnected')
+  const remoteKbHoverTitle = enabledRemoteSources.length > 0
+    ? `${t('kb.remoteToggleHint')}：${enabledRemoteSources.map((s) => s.name || s.url).join('、')}`
+    : t('kb.remoteToggleHint')
+  const webSearchConfigured = Boolean(settings?.webSearchEnabled)
+  const webSearchMeetingOn = webSearchConfigured && (!activeMeeting || activeMeeting.webSearchEnabled !== false)
+  const hasAnySource = kbDocs.length > 0 || remoteKbMeetingOn || webSearchMeetingOn
+  const showUploadArea = docsOpen || (!remoteKbMeetingOn && !webSearchMeetingOn && kbDocs.length === 0)
 
   const statusMeta = useMemo(() => {
     if (assistBusy) return { cls: 'checking', label: t('kb.statusChecking') }
@@ -157,6 +180,23 @@ export function KbAssistantPane({
       const res = await meetingApi.updateMeeting({
         id: activeMeeting.id,
         remoteKbEnabled: !(activeMeeting.remoteKbEnabled !== false),
+      })
+      setActiveMeeting(res.meeting)
+    } catch (err) {
+      showBanner('error', err.message || String(err))
+    }
+  }
+
+  const handleToggleWebSearch = async () => {
+    if (!webSearchConfigured) {
+      if (typeof onOpenSettings === 'function') onOpenSettings()
+      return
+    }
+    if (!activeMeeting) return
+    try {
+      const res = await meetingApi.updateMeeting({
+        id: activeMeeting.id,
+        webSearchEnabled: !(activeMeeting.webSearchEnabled !== false),
       })
       setActiveMeeting(res.meeting)
     } catch (err) {
@@ -500,12 +540,12 @@ export function KbAssistantPane({
             remoteKbConfigured
               ? h('button', {
                   className: `dmn-remote-pill${remoteKbMeetingOn ? '' : ' off'}`,
-                  title: t('kb.remoteToggleHint'),
+                  title: remoteKbHoverTitle,
                   onClick: () => void handleToggleRemoteKb(),
                 },
                   h('span', { className: 'dmn-remote-dot' }),
                   h(KbCloudIcon),
-                  remoteKbMeetingOn ? t('kb.remoteConnected') : t('kb.remoteOff'),
+                  remoteKbMeetingOn ? remoteKbCountLabel : t('kb.remoteOff'),
                 )
               : h('button', {
                   className: 'dmn-remote-pill setup',
@@ -514,6 +554,23 @@ export function KbAssistantPane({
                 },
                   h(KbCloudIcon),
                   t('kb.remoteSetup'),
+                ),
+            webSearchConfigured
+              ? h('button', {
+                  className: `dmn-web-pill${webSearchMeetingOn ? '' : ' off'}`,
+                  title: t('kb.webToggleHint'),
+                  onClick: () => void handleToggleWebSearch(),
+                },
+                  h(KbWebIcon),
+                  webSearchMeetingOn ? t('kb.webOn') : t('kb.webOff'),
+                )
+              : h('button', {
+                  className: 'dmn-web-pill setup',
+                  title: t('settings.webSearchTitle'),
+                  onClick: () => typeof onOpenSettings === 'function' && onOpenSettings(),
+                },
+                  h(KbWebIcon),
+                  t('kb.webSetup'),
                 ),
             kbDocs.map((doc) =>
               h('button', {
@@ -530,15 +587,15 @@ export function KbAssistantPane({
         : h(Fragment, null,
             h('div', { className: 'dmn-kb-section-head' },
               h('span', { className: 'dmn-kb-section-title' }, `${t('kb.docsTitle')} (${kbDocs.length})`),
-              h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '5px', alignItems: 'center' } },
+              h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' } },
                 remoteKbConfigured
                   ? h('button', {
                       className: `dmn-remote-pill${remoteKbMeetingOn ? '' : ' off'}`,
-                      title: t('kb.remoteToggleHint'),
+                      title: remoteKbHoverTitle,
                       onClick: () => void handleToggleRemoteKb(),
                     },
                       h('span', { className: 'dmn-remote-dot' }),
-                      remoteKbMeetingOn ? t('kb.remoteConnected') : t('kb.remoteOff'),
+                      remoteKbMeetingOn ? remoteKbCountLabel : t('kb.remoteOff'),
                     )
                   : h('button', {
                       className: 'dmn-remote-pill setup',
@@ -547,6 +604,23 @@ export function KbAssistantPane({
                     },
                       h(KbCloudIcon),
                       t('kb.remoteSetup'),
+                    ),
+                webSearchConfigured
+                  ? h('button', {
+                      className: `dmn-web-pill${webSearchMeetingOn ? '' : ' off'}`,
+                      title: t('kb.webToggleHint'),
+                      onClick: () => void handleToggleWebSearch(),
+                    },
+                      h(KbWebIcon),
+                      webSearchMeetingOn ? t('kb.webOn') : t('kb.webOff'),
+                    )
+                  : h('button', {
+                      className: 'dmn-web-pill setup',
+                      title: t('settings.webSearchTitle'),
+                      onClick: () => typeof onOpenSettings === 'function' && onOpenSettings(),
+                    },
+                      h(KbWebIcon),
+                      t('kb.webSetup'),
                     ),
                 activeMeeting && kbDocs.length > 0
                   ? h('button', {
@@ -563,7 +637,7 @@ export function KbAssistantPane({
                       onClick: () => void handleClearDocs(),
                     }, t('kb.clearBtn'))
                   : null,
-                (kbDocs.length > 0 || remoteKbMeetingOn)
+                (kbDocs.length > 0 || remoteKbMeetingOn || webSearchMeetingOn)
                   ? h('button', {
                       className: 'dmn-btn dmn-btn-ghost dmn-btn-sm',
                       onClick: () => setDocsOpen(false),
@@ -617,8 +691,10 @@ export function KbAssistantPane({
         : assistCards.map((card) => {
             const isSearching = card.status === 'searching'
             const isNotFound = card.status === 'not_found'
+            const isWebAnswered = card.status === 'web_answered'
+            const isLlmAnswered = card.status === 'llm_answered'
             const latencyLabel = kbFormatLatency(card.latencyMs)
-            const cardCls = `dmn-assist-card${isSearching ? ' searching' : isNotFound ? ' not-found' : ''}`
+            const cardCls = `dmn-assist-card${isSearching ? ' searching' : isNotFound ? ' not-found' : isWebAnswered ? ' web-answered' : isLlmAnswered ? ' llm-answered' : ''}`
             const hasCites = !isSearching && !isNotFound && Array.isArray(card.citations) && card.citations.length > 0
             return h('div', { key: card.id, className: cardCls },
               h('div', { className: 'dmn-assist-head' },
@@ -636,14 +712,28 @@ export function KbAssistantPane({
                 }, '×'),
               ),
 
+              isWebAnswered
+                ? h('div', { className: 'dmn-web-fallback-banner' },
+                    h(KbWebIcon),
+                    t('kb.webBanner'),
+                  )
+                : isLlmAnswered
+                  ? h('div', { className: 'dmn-llm-fallback-banner' },
+                      h(KbSparkleIcon),
+                      t('kb.llmBanner'),
+                    )
+                  : null,
+
               h('div', { className: 'dmn-qa-row' },
                 h('span', { className: 'dmn-qa-badge-q' }, t('assist.qTag')),
                 h('div', { className: 'dmn-assist-q' }, card.question),
               ),
 
               h('div', { className: 'dmn-qa-row' },
-                h('span', { className: `dmn-qa-badge-a${isNotFound ? ' muted' : ''}` }, t('assist.aTag')),
-                h('div', { className: `dmn-assist-a${isSearching ? ' searching' : isNotFound ? ' not-found' : ''}` },
+                h('span', { className: `dmn-qa-badge-a${isNotFound ? ' muted' : isWebAnswered ? ' web' : isLlmAnswered ? ' llm' : ''}` },
+                  isWebAnswered ? t('kb.webTagShort') : isLlmAnswered ? t('kb.llmTagShort') : t('assist.aTag'),
+                ),
+                h('div', { className: `dmn-assist-a${isSearching ? ' searching' : isNotFound ? ' not-found' : isWebAnswered ? ' web' : isLlmAnswered ? ' llm' : ''}` },
                   isSearching
                     ? (card.answer
                         ? h(Fragment, null, card.answer, h('span', { className: 'dmn-streaming-cursor' }))
@@ -658,25 +748,49 @@ export function KbAssistantPane({
                       h('div', { className: 'dmn-cite-links' },
                         hasCites
                           ? card.citations.map((cite, idx) => {
-                              const key = `${card.id}_${cite.chunkId || idx}`
+                              const key = `${card.id}_${cite.chunkId || cite.url || idx}`
                               const open = Boolean(expandedCites[key])
+                              const isWebCite = cite.source === 'web'
                               return h('div', { key },
-                                h('button', {
-                                  className: 'dmn-cite-btn',
-                                  onClick: () => toggleCite(key),
-                                },
-                                  h('span', { style: { color: 'var(--dmn-text-3)', fontSize: '10px' } }, open ? '▾' : '▸'),
-                                  cite.source === 'remote_kb'
-                                    ? h('span', { className: 'dmn-ext-tag remote' }, t('kb.remoteTag'))
-                                    : null,
-                                  h('span', null, `《${cite.docName}》${cite.label ? ` · ${cite.label}` : ''}`),
+                                h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+                                  h('button', {
+                                    className: 'dmn-cite-btn',
+                                    title: open ? t('kb.collapse') : t('kb.expand'),
+                                    onClick: () => toggleCite(key),
+                                  },
+                                    h('span', { style: { color: 'var(--dmn-text-3)', fontSize: '10px' } }, open ? '▾' : '▸'),
+                                    isWebCite
+                                      ? h('span', { className: 'dmn-ext-tag web' }, t('kb.webTag'))
+                                      : cite.source === 'remote_kb'
+                                        ? h('span', { className: 'dmn-ext-tag remote' }, cite.sourceName || t('kb.remoteTag'))
+                                        : null,
+                                  ),
+                                  isWebCite && cite.url
+                                    ? h('a', {
+                                        className: 'dmn-cite-link',
+                                        href: cite.url,
+                                        target: '_blank',
+                                        rel: 'noopener noreferrer',
+                                        title: t('kb.webOpenLink'),
+                                        style: { fontSize: '11.5px', fontWeight: 600 },
+                                      }, `${cite.docName || cite.url}${cite.label ? ` · ${cite.label}` : ''} ↗`)
+                                    : h('button', {
+                                        className: 'dmn-cite-btn',
+                                        onClick: () => toggleCite(key),
+                                      }, isWebCite
+                                        ? `${cite.docName || t('kb.webTag')}${cite.label ? ` · ${cite.label}` : ''}`
+                                        : `《${cite.docName}》${cite.label ? ` · ${cite.label}` : ''}`),
                                 ),
                                 open && cite.excerpt
                                   ? h('div', { className: 'dmn-cite-excerpt' }, cite.excerpt)
                                   : null,
                               )
                             })
-                          : h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-3)' } }, t('assist.medConf')),
+                          : isLlmAnswered
+                            ? h('span', { style: { fontSize: '11.5px', color: '#4338CA', fontWeight: 600 } },
+                                `${t('kb.llmModelPrefix')}${card.model || 'LLM'}`,
+                              )
+                            : h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-3)' } }, t('assist.medConf')),
                       ),
                       h('div', { className: 'dmn-cite-ops' },
                         h('button', {

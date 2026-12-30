@@ -19,18 +19,21 @@ A real-time AI meeting recorder and Meeting Assistant plugin for **DeepSeek Harn
 
 ## What's New in v0.3.0
 
-- **Parallel Multi-Remote Knowledge Base Search (Up to 6 APIs)**:
-  - Add, remove, enable, and test multiple independent remote KB endpoints — each with its own name, URL, API key (`0600` local storage, strictly masked), auth header, mode, and `Top-K`;
-  - Queries all active sources concurrently via `Promise.allSettled` with round-robin interleaved merging and full single-source fault tolerance; automatically migrates legacy single-source configs and tags citations by source name.
-- **3-Tier Fallback on KB Miss (Web Search + Any DSH Model)**:
-  - Zero latency impact on internal KB hits. When internal KBs miss (including no-citation `"not mentioned"` phrasings), automatically cascades through configured search APIs (Bocha / Tavily / Serper / SearXNG / Custom) → DSH's built-in `web_search` tool (discovered from Cordis-wrapped `layers.global.tools`) → free open APIs, and finally any user-selected **Fallback AI Model** (or pick **AI Model Direct Fallback** for instant broad-knowledge answers);
-  - Strict 3-state visual separation: emerald **`A`** (internal docs/KBs), sky-blue **`W`** (web reference with clickable URLs or snippets), and indigo **`AI`** (model general knowledge, never fabricates URLs).
-- **Pause / Resume & Continue Current Meeting**:
-  - Added **Pause** / **Resume** buttons right inside the recording pill dock; automatically rebuilds the microphone stream if paused across sleep/reload;
-  - Completed meetings can now click **Continue Recording** while keeping duration, transcripts, notes, and reference docs intact.
-- **Proactive High-Recall Detection & Outdated-Host Guard**:
-  - Treats substantive implicit leader statements as queries by default (while filtering mic-check/chatter noise), with an optional `Balanced` mode in Settings;
-  - Adds `/bootstrap` capability checks, saved/enabled source counts, and anti-overwrite protection so edits are never silently lost if the host hasn't been restarted.
+**Nothing slows down a meeting faster than stopping everything to dig through files or search the web when someone asks a question.**
+
+`v0.3.0` keeps your meetings flowing smoothly: whenever a question comes up, the Meeting Assistant automatically checks your local files and multiple company knowledge bases first — and if the answer isn't there, immediately searches the web or asks your chosen AI model.
+
+- **Seamless In-Meeting Lookup (Multiple KBs + Web + AI)**:
+  - **Search up to 6 remote knowledge bases at once** (e.g. project docs + company policies together) — if one server is temporarily down, the others still answer;
+  - **Automatic web search & AI model fallback** when internal docs don't have the answer — no switching windows or awkward pauses;
+  - **Clear color-coded sources** so you never mix up company facts with public info: **🟢 A** (internal docs/KBs), **🔵 W** (web reference with clickable links), **🟣 AI** (model general knowledge).
+- **Catches Casual Questions Automatically**:
+  - People rarely ask textbook questions in real meetings. Default detection now catches passing remarks like *"let's double-check that number"* while still ignoring greetings and mic checks.
+- **Pause, Resume & Pick Up Where You Left Off**:
+  - Pause for breaks or phone calls and resume whenever you're ready;
+  - Even after sleep or clicking **End Meeting**, click **Continue Recording** to keep adding to the exact same meeting with all notes, transcripts, and docs intact.
+- **Clearer, Safer Settings**:
+  - Shows how many knowledge bases are saved and enabled, lets you test each one independently, keeps API keys private on your machine, and reminds you to restart if the backend needs a reload.
 
 ## What's New in v0.2.0
 

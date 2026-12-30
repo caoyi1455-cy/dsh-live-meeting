@@ -95,6 +95,24 @@ export function renderMeetingMarkdown(meeting) {
     lines.push('')
   }
 
+  if (Array.isArray(meeting.assistCards) && meeting.assistCards.length > 0) {
+    lines.push('## In-Meeting Reference Q&A')
+    lines.push('')
+    for (const card of [...meeting.assistCards].reverse()) {
+      const cites = Array.isArray(card.citations) && card.citations.length > 0
+        ? card.citations.map((c) => `《${c.docName}》${c.label ? `·${c.label}` : ''}`).join(', ')
+        : ''
+      lines.push(`### \`[${formatElapsed(card.offsetMs || 0)}]\` ${card.question || ''}`)
+      lines.push('')
+      lines.push(card.answer || '')
+      if (cites) {
+        lines.push('')
+        lines.push(`- **Sources**: ${cites}`)
+      }
+      lines.push('')
+    }
+  }
+
   if (Array.isArray(meeting.segments) && meeting.segments.length > 0) {
     lines.push('## Full Transcript')
     lines.push('')

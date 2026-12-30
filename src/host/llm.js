@@ -7,6 +7,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { formatElapsed } from '../shared/format.js'
+import { selectKbContext, selectKbContextFromIndex } from './kbIndex.js'
 
 const DEFAULT_TIMEOUT_MS = 60_000
 
@@ -172,7 +173,11 @@ function buildUserMessage(text) {
  * Dispatch one one-shot completion through DSH's registration-bound `prepareCall`
  * path (matching the official agent loop so third-party routing/retry hooks work).
  */
-async function streamModel(ctx, { system, userText, modelRoute, temperature = 0.2, timeoutMs = DEFAULT_TIMEOUT_MS }, signal) {
+async function streamModel(
+  ctx,
+  { system, userText, modelRoute, temperature = 0.2, timeoutMs = DEFAULT_TIMEOUT_MS, fastMode = false, onDelta },
+  signal,
+) {
   const llm = resolveLlmRuntime(ctx)
   if (!llm) throw new Error('DSH LLM service is not available')
   const selection = resolveEffectiveModel(ctx, modelRoute)
@@ -181,7 +186,8 @@ async function streamModel(ctx, { system, userText, modelRoute, temperature = 0.
   const callConfig = {
     provider: selection.provider,
     model: selection.model,
-    ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+    // 实时会议助手 fastMode 下不透传 reasoningEffort，避免长思考拖慢首字延迟
+    ...(!fastMode && selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
     temperature,
   }
 
@@ -208,6 +214,9 @@ async function streamModel(ctx, { system, userText, modelRoute, temperature = 0.
     for await (const chunk of stream) {
       if (chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string') {
         reply += chunk.text
+        if (typeof onDelta === 'function') {
+          try { onDelta(reply, chunk.text) } catch {}
+        }
       }
     }
     return {
@@ -344,31 +353,397 @@ export async function generateLiveSummary(ctx, meeting, options = {}, signal) {
 
 const ASK_MEETING_SYSTEM = [
   'You are an in-meeting AI assistant answering questions about an ongoing or completed meeting.',
-  'Answer strictly based on the provided transcript, manual notes, and summary, in the SAME language as the user question.',
-  'Cite relevant timestamps like [MM:SS] when referencing what was said.',
-  'If the information was not mentioned in the meeting, say so clearly instead of guessing.',
+  'Answer strictly based on the provided transcript, manual notes, summary, and reference documents (if present), in the SAME language as the user question.',
+  'Cite meeting timestamps like [MM:SS] when referencing what was said, and cite document names like 《文件名》· 位置 when referencing uploaded files.',
+  'If the information was not mentioned in the meeting or reference files, say so clearly instead of guessing.',
   'Keep answers concise, direct, and easy to scan while in a meeting.',
 ].join('\n')
 
 /**
- * Answer an in-meeting or post-meeting question grounded in the transcript.
+ * Answer an in-meeting or post-meeting question grounded in the transcript and optional temp KB.
  */
+function formatDomainTermsHint(domainTerms) {
+  if (!Array.isArray(domainTerms) || domainTerms.length === 0) return ''
+  let out = ''
+  let count = 0
+  for (const term of domainTerms) {
+    const clean = String(term || '').trim()
+    if (!clean) continue
+    const next = out ? `${out}、${clean}` : clean
+    if (next.length > 220 || count >= 30) break
+    out = next
+    count += 1
+  }
+  return out ? `已知专有名词：${out}（输入来自语音转写，请结合专词按同音理解原意）` : ''
+}
+
 export async function askAboutMeeting(ctx, meeting, question, options = {}, signal) {
   const actualSignal = options instanceof AbortSignal ? options : signal
   const modelRoute = options instanceof AbortSignal ? undefined : options?.modelRoute
+  const kbData = options instanceof AbortSignal ? null : options?.kbData
+  const remoteHits = options instanceof AbortSignal ? [] : (Array.isArray(options?.remoteHits) ? options.remoteHits : [])
+  const domainTerms = options instanceof AbortSignal ? [] : (Array.isArray(options?.domainTerms) ? options.domainTerms : [])
   const cleanQ = String(question || '').trim()
   if (!cleanQ) throw new Error('Question cannot be empty')
   const context = buildMeetingContextText(meeting)
+  const termsHint = formatDomainTermsHint(domainTerms)
+  const kbSelection = kbData && Array.isArray(kbData.docs) && kbData.docs.length > 0
+    ? selectKbContext(kbData.docs, cleanQ, { directLimitChars: 12_000, topK: 8, maxContextChars: 8_000 })
+    : null
+  const kbSections = []
+  if (kbSelection && kbSelection.contextText) {
+    kbSections.push(`[Local Reference Documents (${kbSelection.mode === 'full' ? 'Full Text' : 'Top Relevant Chunks'})]\n${kbSelection.contextText}`)
+  }
+  if (remoteHits.length > 0) {
+    const remoteText = remoteHits.map((h, i) => `[K${i + 1}] 《${h.docName}》· ${h.label || '远程库命中'}\n${h.text}`).join('\n\n---\n\n')
+    kbSections.push(`[Remote Knowledge Base Hits]\n${remoteText}`)
+  }
+  const kbBlock = kbSections.length > 0 ? `\n\n${kbSections.join('\n\n')}` : ''
   const recentQa = Array.isArray(meeting.qa) && meeting.qa.length > 0
     ? '\n[Previous Q&A]\n' + meeting.qa.slice(-4).map((q) => `Q: ${q.question}\nA: ${q.answer}`).join('\n\n')
     : ''
-  const userText = `${context}${recentQa}\n\n[User Question]\n${cleanQ}`
+  const termsBlock = termsHint ? `\n\n${termsHint}` : ''
+  const userText = `${context}${termsBlock}${kbBlock}${recentQa}\n\n[User Question]\n${cleanQ}`
   const { text, modelLabel } = await streamModel(
     ctx,
     { system: ASK_MEETING_SYSTEM, userText, modelRoute, temperature: 0.2, timeoutMs: 60_000 },
     actualSignal,
   )
   return { answer: text, modelLabel }
+}
+
+export const KB_NOT_FOUND_TEXT = '资料库没有该资料'
+
+const KB_ASSIST_AUTO_SYSTEM = [
+  '你是会议助手，实时为开会者从参考资料片段 [R1..Rn] 中极速检索答案。',
+  '速度第一，直接输出极简 3 行纯文本，不要 Markdown 代码块或任何多余解释：',
+  '如果是纯麦克风试音/闲聊寒暄/根本不是问题，只输出：SKIP',
+  '否则严格按以下 3 行输出：',
+  '问题：<用1句简短清晰的话概括提问>',
+  `答案：<1~3句可直接口述的简洁结论，把核心数字/日期/条款放最前面；如果资料片段里没有答案，只写：${KB_NOT_FOUND_TEXT}>`,
+  '出处：<如 R1, R2；没有出处则写 无>',
+  '铁律：严禁编造资料片段里不存在的事实、数字或引用编号。',
+].join('\n')
+
+const KB_ASSIST_MANUAL_SYSTEM = [
+  '你是会议助手，针对用户提问从参考资料片段 [R1..Rn] 中极速检索答案。可参考最近几句对话消解“这个/刚才那个”的指代。',
+  '严格按以下 3 行纯文本输出，不要 Markdown 代码块或任何多余解释：',
+  '问题：<用1句简短清晰的话概括提问>',
+  `答案：<1~3句可直接口述的简洁结论，把核心数字/日期/条款放最前面；如果资料片段里没有答案，只写：${KB_NOT_FOUND_TEXT}>`,
+  '出处：<如 R1, R2；没有出处则写 无>',
+  '铁律：严禁编造资料片段里不存在的事实、数字或引用编号。',
+].join('\n')
+
+const NOT_FOUND_HINTS = [
+  '资料库没有该资料',
+  '没有该资料',
+  '资料库没有相关',
+  '参考资料中没有',
+  '参考资料未提及',
+  '资料中未找到',
+  '未在资料中找到',
+  '未找到相关内容',
+  '无相关资料',
+]
+
+function parseFastKbReply(raw, fallbackQuestion) {
+  const cleaned = String(raw || '').replace(/```[a-z]*\s*/gi, '').replace(/```/g, '').trim()
+  if (!cleaned) return null
+
+  if (/^SKIP\b/i.test(cleaned) && cleaned.length <= 12) {
+    return { skip: true }
+  }
+
+  // 兼容部分模型偶尔仍输出 JSON 的情况
+  if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
+    try {
+      const obj = JSON.parse(cleaned)
+      if (obj.shouldAnswer === false) return { skip: true }
+      return {
+        skip: false,
+        question: String(obj.question || fallbackQuestion || '').trim(),
+        answer: String(obj.answer || '').trim(),
+        citationRefs: Array.isArray(obj.citationRefs) ? obj.citationRefs : [],
+      }
+    } catch {
+      // 回落纯文本解析
+    }
+  }
+
+  const qMatch = cleaned.match(/(?:^|\n)\s*问题\s*[:：]\s*(.+)/)
+  const aMatch = cleaned.match(/(?:^|\n)\s*答案\s*[:：]\s*([\s\S]*?)(?=\n\s*出处\s*[:：]|$)/)
+  const cMatch = cleaned.match(/(?:^|\n)\s*出处\s*[:：]\s*(.+)/)
+
+  const question = (qMatch ? qMatch[1] : fallbackQuestion || '').trim().replace(/^["「『]|["」』]$/g, '')
+  let answer = aMatch ? aMatch[1].trim() : ''
+  if (!answer && !qMatch) {
+    answer = cleaned.replace(/(?:^|\n)\s*出处\s*[:：].*$/s, '').trim()
+  }
+  const citeRaw = cMatch ? cMatch[1].trim() : ''
+  const citationRefs = citeRaw && citeRaw !== '无' && !/^(?:none|n\/a)$/i.test(citeRaw)
+    ? (citeRaw.match(/R\d+/gi) || [])
+    : []
+
+  return { skip: false, question, answer, citationRefs }
+}
+
+function parseStreamingKbDraft(accumulated, fallbackQuestion) {
+  const cleaned = String(accumulated || '').replace(/```[a-z]*\s*/gi, '').trim()
+  if (!cleaned || /^S(?:K(?:I(?:P)?)?)?$/i.test(cleaned)) {
+    return null
+  }
+  const qMatch = cleaned.match(/(?:^|\n)\s*问题\s*[:：]\s*([^\n]+)/)
+  const aMatch = cleaned.match(/(?:^|\n)\s*答案\s*[:：]\s*([\s\S]*?)(?=\n\s*出处\s*[:：]|$)/)
+  if (!qMatch && !aMatch) return null
+  return {
+    question: qMatch ? qMatch[1].trim().slice(0, 160) : String(fallbackQuestion || '').trim().slice(0, 160),
+    answer: aMatch ? aMatch[1].trim() : '',
+  }
+}
+
+/**
+ * 极速流式会议助手检索：
+ * - 优先使用预构建内存索引 kbIndex（0 磁盘、检索 < 1ms）
+ * - 紧凑上下文预算（直喂 3,500 字 / BM25 Top-4 共 3,200 字 / 最近 5 句 ≤ 600 字）
+ * - 极简 3 行纯文本流式协议 + fastMode 跳过推理思考
+ * - 无答案统一规范为 `资料库没有该资料`
+ */
+export async function answerFromMeetingKb(
+  ctx,
+  meeting,
+  kbDataOrIndex,
+  { triggerText, offsetMs = 0, speaker = '', mode = 'auto', modelRoute, onDelta, remoteHits = [], skipLocal = false, domainTerms = [] } = {},
+  signal,
+) {
+  const startAt = Date.now()
+  const cleanTrigger = String(triggerText || '').trim()
+  if (!cleanTrigger) return { answered: false, skipped: true, latencyMs: 0 }
+
+  const isIndex = Boolean(kbDataOrIndex && Array.isArray(kbDataOrIndex.docTfs))
+  const hasLocalDocs = !skipLocal && (isIndex
+    ? (kbDataOrIndex.chunks || []).length > 0
+    : Array.isArray(kbDataOrIndex?.docs) && kbDataOrIndex.docs.length > 0)
+  const validRemoteHits = Array.isArray(remoteHits) ? remoteHits.filter((h) => h && h.text) : []
+
+  if (!hasLocalDocs && validRemoteHits.length === 0) {
+    return {
+      answered: true,
+      skipped: false,
+      status: 'not_found',
+      question: cleanTrigger.slice(0, 160),
+      triggerText: cleanTrigger,
+      answer: KB_NOT_FOUND_TEXT,
+      confidence: 'low',
+      mode: mode === 'manual' ? 'manual' : 'auto',
+      offsetMs,
+      speaker,
+      model: '',
+      latencyMs: Date.now() - startAt,
+      citations: [],
+    }
+  }
+
+  // 紧凑上下文：仅取最近 5 句逐字稿（总长 ≤ 600 字）用于指代消解
+  const segments = Array.isArray(meeting?.segments) ? meeting.segments : []
+  const recentSegments = segments.slice(-5)
+  let recentText = recentSegments
+    .map((s) => `[${formatElapsed(s.startMs || 0)}]${s.speaker ? ` ${s.speaker}:` : ''} ${s.text}`)
+    .join('\n')
+  if (recentText.length > 600) recentText = recentText.slice(-600)
+
+  const retrievalQuery = [cleanTrigger, recentSegments.slice(-2).map((s) => s.text).join(' ')].join(' ')
+  const localSelection = hasLocalDocs
+    ? (isIndex
+        ? selectKbContextFromIndex(kbDataOrIndex, retrievalQuery, {
+            directLimitChars: 3_500,
+            topK: 4,
+            maxContextChars: validRemoteHits.length > 0 ? 2_200 : 3_200,
+          })
+        : selectKbContext(kbDataOrIndex.docs, retrievalQuery, {
+            directLimitChars: 3_500,
+            topK: 4,
+            maxContextChars: validRemoteHits.length > 0 ? 2_200 : 3_200,
+          }))
+    : { mode: 'empty', refs: [], contextText: '' }
+
+  // 合并本地与远程知识库片段，统一编号为 R1..Rn，总预算 ≤ 3,800 字
+  const mergedRefs = []
+  const mergedBlocks = []
+  let usedChars = 0
+  const MAX_MERGED_CHARS = 3_800
+
+  for (const r of localSelection.refs || []) {
+    const refId = `R${mergedRefs.length + 1}`
+    const body = String(r.excerpt || '').trim()
+    const block = `[${refId}] 《${r.docName}》· ${r.label}\n${body}`
+    if (mergedBlocks.length > 0 && usedChars + block.length > MAX_MERGED_CHARS) break
+    mergedRefs.push({ ...r, refId, source: 'local' })
+    mergedBlocks.push(block)
+    usedChars += block.length
+  }
+
+  for (const h of validRemoteHits) {
+    const refId = `R${mergedRefs.length + 1}`
+    const body = String(h.text || '').trim().slice(0, 900)
+    const block = `[${refId}] [远程知识库] 《${h.docName}》· ${h.label || '命中片段'}\n${body}`
+    if (mergedBlocks.length > 0 && usedChars + block.length > MAX_MERGED_CHARS) break
+    mergedRefs.push({
+      refId,
+      docId: h.docId,
+      docName: h.docName,
+      label: h.label || '远程库命中',
+      chunkId: h.chunkId,
+      score: h.score || 0,
+      excerpt: body.slice(0, 600),
+      source: 'remote_kb',
+    })
+    mergedBlocks.push(block)
+    usedChars += block.length
+  }
+
+  const selection = {
+    mode: hasLocalDocs && validRemoteHits.length > 0 ? 'merged' : (validRemoteHits.length > 0 ? 'remote_kb' : localSelection.mode),
+    refs: mergedRefs,
+    contextText: mergedBlocks.join('\n\n---\n\n'),
+  }
+
+  // 如果本地与远程均无任何有效命中，秒回「资料库没有该资料」，不浪费一次模型调用！
+  if (!selection.contextText) {
+    return {
+      answered: true,
+      skipped: false,
+      status: 'not_found',
+      question: cleanTrigger.slice(0, 160),
+      triggerText: cleanTrigger,
+      answer: KB_NOT_FOUND_TEXT,
+      confidence: 'low',
+      mode: mode === 'manual' ? 'manual' : 'auto',
+      offsetMs,
+      speaker,
+      model: 'fast-miss',
+      latencyMs: Date.now() - startAt,
+      citations: [],
+    }
+  }
+
+  const effectiveTerms = Array.isArray(domainTerms) && domainTerms.length > 0
+    ? domainTerms
+    : (Array.isArray(kbDataOrIndex?.domainTerms) ? kbDataOrIndex.domainTerms : [])
+  const termsHint = formatDomainTermsHint(effectiveTerms)
+  const system = mode === 'manual' ? KB_ASSIST_MANUAL_SYSTEM : KB_ASSIST_AUTO_SYSTEM
+  const userText = [
+    termsHint,
+    recentText ? `最近对话：\n${recentText}` : '',
+    `当前提问：\n${cleanTrigger}`,
+    `参考资料片段：\n${selection.contextText}`,
+  ].filter(Boolean).join('\n\n')
+
+  let lastEmitAt = 0
+  const { text, modelLabel } = await streamModel(
+    ctx,
+    {
+      system,
+      userText,
+      modelRoute,
+      temperature: 0.05,
+      timeoutMs: 30_000,
+      fastMode: true,
+      onDelta: typeof onDelta === 'function'
+        ? (acc) => {
+            const now = Date.now()
+            if (now - lastEmitAt < 40) return
+            const draft = parseStreamingKbDraft(acc, cleanTrigger)
+            if (draft && (draft.answer || draft.question)) {
+              lastEmitAt = now
+              onDelta({ ...draft, latencyMs: now - startAt })
+            }
+          }
+        : undefined,
+    },
+    signal,
+  )
+
+  const latencyMs = Date.now() - startAt
+  const parsed = parseFastKbReply(text, cleanTrigger)
+  if (!parsed) {
+    return {
+      answered: true,
+      skipped: false,
+      status: 'not_found',
+      question: cleanTrigger.slice(0, 160),
+      triggerText: cleanTrigger,
+      answer: KB_NOT_FOUND_TEXT,
+      confidence: 'low',
+      mode: mode === 'manual' ? 'manual' : 'auto',
+      offsetMs,
+      speaker,
+      model: modelLabel,
+      latencyMs,
+      citations: [],
+    }
+  }
+
+  if (mode === 'auto' && parsed.skip) {
+    return { answered: false, skipped: true, model: modelLabel, latencyMs }
+  }
+
+  const rawAnswer = String(parsed.answer || '').trim()
+  const refMap = new Map(selection.refs.map((r) => [r.refId.toUpperCase(), r]))
+  const citations = []
+  const seenChunks = new Set()
+  for (const ref of Array.isArray(parsed.citationRefs) ? parsed.citationRefs : []) {
+    const key = String(ref || '').trim().toUpperCase().replace(/^\[|\]$/g, '')
+    const hit = refMap.get(key)
+    if (!hit || seenChunks.has(hit.chunkId)) continue
+    seenChunks.add(hit.chunkId)
+    citations.push({
+      refId: hit.refId,
+      docId: hit.docId,
+      docName: hit.docName,
+      label: hit.label,
+      chunkId: hit.chunkId,
+      excerpt: hit.excerpt,
+      source: hit.source || 'local',
+    })
+  }
+
+  const isNotFound = !rawAnswer
+    || NOT_FOUND_HINTS.some((hint) => rawAnswer.includes(hint))
+    || (citations.length === 0 && selection.mode === 'bm25' && rawAnswer.length < 40 && /没有|未找到|未提及/.test(rawAnswer))
+
+  if (isNotFound) {
+    return {
+      answered: true,
+      skipped: false,
+      status: 'not_found',
+      question: String(parsed.question || cleanTrigger).trim().slice(0, 160),
+      triggerText: cleanTrigger,
+      answer: KB_NOT_FOUND_TEXT,
+      confidence: 'low',
+      mode: mode === 'manual' ? 'manual' : 'auto',
+      offsetMs,
+      speaker,
+      model: modelLabel,
+      latencyMs,
+      citations: [],
+    }
+  }
+
+  return {
+    answered: true,
+    skipped: false,
+    status: 'answered',
+    question: String(parsed.question || cleanTrigger).trim().slice(0, 160),
+    triggerText: cleanTrigger,
+    answer: rawAnswer,
+    confidence: citations.length > 0 ? 'high' : 'medium',
+    mode: mode === 'manual' ? 'manual' : 'auto',
+    offsetMs,
+    speaker,
+    model: modelLabel,
+    latencyMs,
+    citations,
+  }
 }
 
 const FINAL_MINUTES_SYSTEM = [

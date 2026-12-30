@@ -34,6 +34,7 @@ const clientModules = [
   'src/client/styles.js',
   'src/client/api.js',
   'src/client/audio.js',
+  'src/client/KbAssistantPane.js',
   'src/client/MeetingNotesView.js',
   'src/client/index.js',
 ]

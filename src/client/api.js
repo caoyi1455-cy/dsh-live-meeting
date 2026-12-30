@@ -81,6 +81,63 @@ export const meetingApi = {
   askMeeting(meetingId, question, model) {
     return requestJson('/ask', { method: 'POST', body: JSON.stringify({ meetingId, question, ...(model ? { model } : {}) }) })
   },
+  uploadKbFiles(meetingId, files) {
+    return requestJson('/kb/upload', { method: 'POST', body: JSON.stringify({ meetingId, files }) })
+  },
+  deleteKbDoc(meetingId, docId) {
+    return requestJson('/kb/delete', { method: 'POST', body: JSON.stringify({ meetingId, docId }) })
+  },
+  clearKbDocs(meetingId) {
+    return requestJson('/kb/delete', { method: 'POST', body: JSON.stringify({ meetingId, action: 'clear' }) })
+  },
+  queryKb(meetingId, payload) {
+    return requestJson('/kb/query', { method: 'POST', body: JSON.stringify({ meetingId, ...payload }) })
+  },
+  mutateAssistCard(meetingId, cardId, action) {
+    return requestJson('/kb/assist/mutate', { method: 'POST', body: JSON.stringify({ meetingId, cardId, action }) })
+  },
+  async testRemoteKb(payload) {
+    const res = await fetch(`${CLIENT_API_PREFIX}/kb/test-remote-kb`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload || {}),
+    })
+    const text = await res.text()
+    try {
+      return text ? JSON.parse(text) : { ok: false, message: `HTTP ${res.status}` }
+    } catch {
+      return { ok: false, message: `HTTP ${res.status}: ${text.slice(0, 120)}` }
+    }
+  },
+  async testRemoteParser(payload) {
+    const res = await fetch(`${CLIENT_API_PREFIX}/kb/test-remote-parser`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload || {}),
+    })
+    const text = await res.text()
+    try {
+      return text ? JSON.parse(text) : { ok: false, message: `HTTP ${res.status}` }
+    } catch {
+      return { ok: false, message: `HTTP ${res.status}: ${text.slice(0, 120)}` }
+    }
+  },
+  listKbPacks() {
+    return requestJson('/kb/packs')
+  },
+  mutateKbPack(payload) {
+    return requestJson('/kb/packs', { method: 'POST', body: JSON.stringify(payload) })
+  },
   updateSettings(patch) {
     return requestJson('/settings', { method: 'POST', body: JSON.stringify(patch) })
   },

@@ -4,6 +4,40 @@
  */
 
 const WAVE_WEIGHTS = [0.35, 0.55, 0.85, 1.0, 0.72, 0.92, 0.62, 0.42, 0.78, 0.5]
+const PANE_RATIOS_STORAGE_KEY = 'dsh-live-meeting.pane-ratios.v1'
+const DEFAULT_PANE_RATIOS = [30, 40, 30]
+const MIN_PANE_RATIO = 16
+
+function loadSavedPaneRatios() {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_PANE_RATIOS
+    const raw = localStorage.getItem(PANE_RATIOS_STORAGE_KEY)
+    if (!raw) return DEFAULT_PANE_RATIOS
+    const parsed = JSON.parse(raw)
+    if (
+      Array.isArray(parsed)
+      && parsed.length === 3
+      && parsed.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= MIN_PANE_RATIO && n <= 80)
+    ) {
+      const sum = parsed[0] + parsed[1] + parsed[2]
+      if (sum > 0) {
+        return parsed.map((n) => Number(((n / sum) * 100).toFixed(2)))
+      }
+    }
+  } catch {
+    // Ignore storage access errors in sandboxed webviews.
+  }
+  return DEFAULT_PANE_RATIOS
+}
+
+function savePaneRatios(ratios) {
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.setItem(PANE_RATIOS_STORAGE_KEY, JSON.stringify(ratios))
+  } catch {
+    // Ignore storage quota / privacy errors.
+  }
+}
 
 // Module-level recorder controller so switching DSH sidebar tabs mid-meeting
 // keeps microphone capture and live transcription running seamlessly.
@@ -39,16 +73,54 @@ function MicIcon({ size = 14 }) {
 
 function SidebarToggleIcon() {
   return h('svg', {
-    width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none',
+    width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
+    stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+  },
+    h('circle', { cx: 8, cy: 8, r: 5.8 }),
+    h('path', { d: 'M8 4.8v3.4l2.2 1.4' }),
+  )
+}
+
+function MnSearchIcon() {
+  return h('svg', {
+    width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none',
+    stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round',
+  },
+    h('circle', { cx: 7, cy: 7, r: 4.5 }),
+    h('path', { d: 'M10.5 10.5L13.5 13.5' }),
+  )
+}
+
+function MnGlobeIcon() {
+  return h('svg', {
+    width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none',
     stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
   },
-    h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 1.8 }),
-    h('path', { d: 'M6 2.5v11' }),
+    h('circle', { cx: 8, cy: 8, r: 5.6 }),
+    h('path', { d: 'M2.6 8h10.8M8 2.4c1.6 1.7 1.6 9.5 0 11.2M8 2.4c-1.6 1.7-1.6 9.5 0 11.2' }),
+  )
+}
+
+function MnWaveIcon() {
+  return h('svg', {
+    width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none',
+    stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round',
+  },
+    h('path', { d: 'M3 6.5v3M6 4v8M9 5.5v5M12 6.8v2.4' }),
+  )
+}
+
+function MnModelSparkIcon() {
+  return h('svg', {
+    width: 13, height: 13, viewBox: '0 0 24 24', fill: 'currentColor',
+    style: { color: 'var(--dmn-indigo)' },
+  },
+    h('path', { d: 'M12 3l1.7 5.2a3 3 0 0 0 2.1 2.1L21 12l-5.2 1.7a3 3 0 0 0-2.1 2.1L12 21l-1.7-5.2a3 3 0 0 0-2.1-2.1L3 12l5.2-1.7a3 3 0 0 0 2.1-2.1L12 3z' }),
   )
 }
 
 export function MeetingNotesView() {
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [sidebarOpen, setSidebarOpen] = useState(false)
   const [meetings, setMeetings] = useState([])
   const [meetingSearch, setMeetingSearch] = useState('')
   const [activeMeeting, setActiveMeeting] = useState(null)
@@ -59,7 +131,25 @@ export function MeetingNotesView() {
     saveAudio: true,
     language: 'auto',
     model: '',
+    autoKbAssist: true,
+    kbAssistCooldownSec: 2,
+    remoteKbEnabled: false,
+    remoteKbUrl: '',
+    remoteKbAuthHeader: 'Authorization',
+    remoteKbMode: 'hybrid',
+    remoteKbTopK: 5,
+    remoteKbPriority: 'merge',
+    remoteKbHasKey: false,
+    remoteKbApiKeyHint: '',
+    remoteParserEnabled: false,
+    remoteParserUrl: '',
+    remoteParserAuthHeader: 'Authorization',
+    remoteParserMode: 'fallback',
+    remoteParserFormat: 'multipart',
+    remoteParserHasKey: false,
+    remoteParserApiKeyHint: '',
   })
+  const [packs, setPacks] = useState([])
   const [stt, setStt] = useState({ available: false, providers: [], selection: null })
   const [defaultModel, setDefaultModel] = useState(null)
   const [modelGroups, setModelGroups] = useState([])
@@ -90,7 +180,7 @@ export function MeetingNotesView() {
   const [editingSpeakerSegId, setEditingSpeakerSegId] = useState(null)
   const [editingSpeakerText, setEditingSpeakerText] = useState('')
 
-  // Right pane tabs & state
+  // Right pane tabs & state (Meeting Assistant is now a standalone center pane)
   const [rightTab, setRightTab] = useState('summary') // 'summary' | 'notes' | 'ask' | 'settings'
   const [summaryView, setSummaryView] = useState('live') // 'live' | 'minutes'
   const [summaryBusy, setSummaryBusy] = useState(false)
@@ -100,21 +190,83 @@ export function MeetingNotesView() {
   const [editingMinutesText, setEditingMinutesText] = useState('')
   const [copiedFlag, setCopiedFlag] = useState(false)
 
+  const [assistBusy, setAssistBusy] = useState(false)
+
   const [noteDraft, setNoteDraft] = useState('')
   const [askDraft, setAskDraft] = useState('')
   const [askBusy, setAskBusy] = useState(false)
 
   const [settingsDraft, setSettingsDraft] = useState(null)
   const [settingsSavedMsg, setSettingsSavedMsg] = useState('')
+  const [remoteKbKeyDraft, setRemoteKbKeyDraft] = useState('')
+  const [remoteKbTestBusy, setRemoteKbTestBusy] = useState(false)
+  const [remoteKbTestMsg, setRemoteKbTestMsg] = useState(null) // { ok: boolean, text: string }
+  const [remoteKeyDraft, setRemoteKeyDraft] = useState('')
+  const [remoteTestBusy, setRemoteTestBusy] = useState(false)
+  const [remoteTestMsg, setRemoteTestMsg] = useState(null) // { ok: boolean, text: string }
 
   const [banner, setBanner] = useState(null) // { kind: 'error' | 'info', text: string }
   const [titleDraft, setTitleDraft] = useState('')
+  const [paneRatios, setPaneRatios] = useState(loadSavedPaneRatios)
+  const [draggingSplitter, setDraggingSplitter] = useState(null) // null | 0 | 1
 
+  const bodyRef = useRef(null)
   const transcriptScrollRef = useRef(null)
   const activeIdRef = useRef(null)
   const speakerTagRef = useRef(speakerTag)
   const sttProviderRef = useRef(selectedSttProvider)
   const langRef = useRef(selectedLang)
+
+  const startSplitDrag = useCallback((splitterIndex, ev) => {
+    if (!ev || ev.button !== 0 || !bodyRef.current) return
+    ev.preventDefault()
+    const startX = ev.clientX
+    const startRatios = [...paneRatios]
+    const totalWidth = Math.max(300, bodyRef.current.clientWidth - 48) // Subtract 24px padding + 2x12px splitters
+    let latestRatios = startRatios
+
+    setDraggingSplitter(splitterIndex)
+    const prevUserSelect = typeof document !== 'undefined' ? document.body.style.userSelect : ''
+    const prevCursor = typeof document !== 'undefined' ? document.body.style.cursor : ''
+    if (typeof document !== 'undefined') {
+      document.body.style.userSelect = 'none'
+      document.body.style.cursor = 'col-resize'
+    }
+
+    const onMove = (moveEv) => {
+      const dxPct = ((moveEv.clientX - startX) / totalWidth) * 100
+      const pairSum = startRatios[splitterIndex] + startRatios[splitterIndex + 1]
+      const minLeft = MIN_PANE_RATIO
+      const maxLeft = Math.max(MIN_PANE_RATIO, pairSum - MIN_PANE_RATIO)
+      const nextLeft = Math.min(maxLeft, Math.max(minLeft, startRatios[splitterIndex] + dxPct))
+      const nextRight = pairSum - nextLeft
+      latestRatios = [...startRatios]
+      latestRatios[splitterIndex] = Number(nextLeft.toFixed(2))
+      latestRatios[splitterIndex + 1] = Number(nextRight.toFixed(2))
+      setPaneRatios(latestRatios)
+    }
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      setDraggingSplitter(null)
+      if (typeof document !== 'undefined') {
+        document.body.style.userSelect = prevUserSelect
+        document.body.style.cursor = prevCursor
+      }
+      savePaneRatios(latestRatios)
+    }
+
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }, [paneRatios])
+
+  const resetPaneRatios = useCallback(() => {
+    setPaneRatios(DEFAULT_PANE_RATIOS)
+    savePaneRatios(DEFAULT_PANE_RATIOS)
+  }, [])
 
   activeIdRef.current = activeMeeting?.id || null
   speakerTagRef.current = speakerTag
@@ -149,6 +301,7 @@ export function MeetingNotesView() {
       setMeetings(data.meetings || [])
       setSettings(data.settings || {})
       setSettingsDraft(data.settings || {})
+      setPacks(Array.isArray(data.packs) ? data.packs : [])
       setStt(data.stt || { available: false, providers: [], selection: null })
       setDefaultModel(data.defaultModel || null)
       setModelGroups(Array.isArray(data.models) ? data.models : [])
@@ -201,10 +354,78 @@ export function MeetingNotesView() {
       if (ev.type === 'segment-added' && ev.meetingId === activeIdRef.current) {
         void loadMeetingDetail(ev.meetingId)
       }
-      if (ev.type === 'meeting-created' || ev.type === 'meeting-updated' || ev.type === 'meeting-deleted' || ev.type === 'segment-added' || ev.type === 'summary-updated') {
+      if (ev.type === 'kb-updated' && ev.meetingId === activeIdRef.current) {
+        void loadMeetingDetail(ev.meetingId)
+      }
+      if (ev.type === 'assist-started' && ev.meetingId === activeIdRef.current) {
+        setAssistBusy(true)
+        return
+      }
+      if (ev.type === 'assist-idle' && ev.meetingId === activeIdRef.current) {
+        setAssistBusy(false)
+        return
+      }
+      if (ev.type === 'assist-error' && ev.meetingId === activeIdRef.current) {
+        setAssistBusy(false)
+        if (ev.error) showBanner('error', ev.error)
+        return
+      }
+      if (ev.type === 'assist-added' && ev.meetingId === activeIdRef.current) {
+        if (ev.card) {
+          setActiveMeeting((cur) => {
+            if (!cur || cur.id !== ev.meetingId) return cur
+            const exists = (cur.assistCards || []).some((c) => c.id === ev.card.id)
+            if (exists) return cur
+            return { ...cur, assistCards: [ev.card, ...(cur.assistCards || [])] }
+          })
+        } else {
+          void loadMeetingDetail(ev.meetingId)
+        }
+        return
+      }
+      if (ev.type === 'assist-delta' && ev.meetingId === activeIdRef.current) {
+        setActiveMeeting((cur) => {
+          if (!cur || cur.id !== ev.meetingId) return cur
+          const cards = (cur.assistCards || []).map((c) => (
+            c.id === ev.cardId
+              ? {
+                  ...c,
+                  ...(ev.question ? { question: ev.question } : {}),
+                  ...(typeof ev.answer === 'string' ? { answer: ev.answer } : {}),
+                  ...(Number.isFinite(ev.latencyMs) ? { latencyMs: ev.latencyMs } : {}),
+                }
+              : c
+          ))
+          return { ...cur, assistCards: cards }
+        })
+        return
+      }
+      if (ev.type === 'assist-updated' && ev.meetingId === activeIdRef.current) {
+        if (ev.card) {
+          setActiveMeeting((cur) => {
+            if (!cur || cur.id !== ev.meetingId) return cur
+            const cards = (cur.assistCards || []).map((c) => (c.id === ev.card.id ? ev.card : c))
+            return { ...cur, assistCards: cards }
+          })
+        } else if (ev.deletedCardId) {
+          setActiveMeeting((cur) => {
+            if (!cur || cur.id !== ev.meetingId) return cur
+            return { ...cur, assistCards: (cur.assistCards || []).filter((c) => c.id !== ev.deletedCardId) }
+          })
+        } else {
+          void loadMeetingDetail(ev.meetingId)
+        }
+        return
+      }
+      if (ev.type === 'packs-updated' && Array.isArray(ev.packs)) {
+        setPacks(ev.packs)
+        return
+      }
+      if (ev.type === 'meeting-created' || ev.type === 'meeting-updated' || ev.type === 'meeting-deleted' || ev.type === 'segment-added' || ev.type === 'summary-updated' || ev.type === 'kb-updated') {
         void meetingApi.bootstrap().then((d) => {
           setMeetings(d.meetings || [])
           if (d.stt) setStt(d.stt)
+          if (Array.isArray(d.packs)) setPacks(d.packs)
           if (d.defaultModel !== undefined) setDefaultModel(d.defaultModel)
           if (Array.isArray(d.models)) setModelGroups(d.models)
         }).catch(() => {})
@@ -217,13 +438,12 @@ export function MeetingNotesView() {
     }
   }, [loadBootstrap, loadMeetingDetail, showBanner])
 
-  // Auto-scroll transcript to bottom when new segments arrive
+  // Keep newest live transcript at top when scrolled near top
   useEffect(() => {
     const el = transcriptScrollRef.current
     if (!el) return
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140
-    if (nearBottom) {
-      el.scrollTop = el.scrollHeight
+    if (el.scrollTop < 120) {
+      el.scrollTop = 0
     }
   }, [activeMeeting?.segments?.length])
 
@@ -550,16 +770,81 @@ export function MeetingNotesView() {
     }
   }
 
-  const handleSaveSettings = async () => {
+  const handleSaveSettings = async (extraPatch = {}) => {
     if (!settingsDraft) return
     try {
-      const res = await meetingApi.updateSettings(settingsDraft)
+      const payload = {
+        ...settingsDraft,
+        ...(remoteKbKeyDraft.trim() ? { remoteKbApiKey: remoteKbKeyDraft.trim() } : {}),
+        ...(remoteKeyDraft.trim() ? { remoteParserApiKey: remoteKeyDraft.trim() } : {}),
+        ...extraPatch,
+      }
+      const res = await meetingApi.updateSettings(payload)
       setSettings(res.settings)
       setSettingsDraft(res.settings)
+      setRemoteKbKeyDraft('')
+      setRemoteKeyDraft('')
       setSettingsSavedMsg(t('settings.saved'))
       setTimeout(() => setSettingsSavedMsg(''), 2500)
     } catch (err) {
       showBanner('error', err.message || String(err))
+    }
+  }
+
+  const handleTestRemoteKb = async () => {
+    if (remoteKbTestBusy) return
+    setRemoteKbTestBusy(true)
+    setRemoteKbTestMsg(null)
+    try {
+      const draft = settingsDraft || settings
+      const res = await meetingApi.testRemoteKb({
+        remoteKbUrl: draft.remoteKbUrl || '',
+        remoteKbAuthHeader: draft.remoteKbAuthHeader || 'Authorization',
+        remoteKbMode: draft.remoteKbMode || 'hybrid',
+        ...(remoteKbKeyDraft.trim() ? { remoteKbApiKey: remoteKbKeyDraft.trim() } : {}),
+      })
+      setRemoteKbTestMsg({ ok: Boolean(res.ok), text: res.message || (res.ok ? 'OK' : 'Error') })
+    } catch (err) {
+      setRemoteKbTestMsg({ ok: false, text: err.message || String(err) })
+    } finally {
+      setRemoteKbTestBusy(false)
+    }
+  }
+
+  const handleTestRemoteParser = async () => {
+    if (remoteTestBusy) return
+    setRemoteTestBusy(true)
+    setRemoteTestMsg(null)
+    try {
+      const draft = settingsDraft || settings
+      const res = await meetingApi.testRemoteParser({
+        remoteParserUrl: draft.remoteParserUrl || '',
+        remoteParserAuthHeader: draft.remoteParserAuthHeader || 'Authorization',
+        ...(remoteKeyDraft.trim() ? { remoteParserApiKey: remoteKeyDraft.trim() } : {}),
+      })
+      setRemoteTestMsg({ ok: Boolean(res.ok), text: res.message || (res.ok ? 'OK' : 'Error') })
+    } catch (err) {
+      setRemoteTestMsg({ ok: false, text: err.message || String(err) })
+    } finally {
+      setRemoteTestBusy(false)
+    }
+  }
+
+  const handleLookupSegment = async (seg) => {
+    if (!activeMeeting || assistBusy) return
+    setAssistBusy(true)
+    try {
+      const res = await meetingApi.queryKb(activeMeeting.id, {
+        query: seg.text,
+        offsetMs: seg.startMs || 0,
+        speaker: seg.speaker || '',
+        model: selectedModel || undefined,
+      })
+      if (res.meeting) setActiveMeeting(res.meeting)
+    } catch (err) {
+      showBanner('error', err.message || String(err))
+    } finally {
+      setAssistBusy(false)
     }
   }
 
@@ -618,11 +903,12 @@ export function MeetingNotesView() {
   const filteredSegments = useMemo(() => {
     const segs = activeMeeting?.segments || []
     const q = segFilter.trim().toLowerCase()
-    return segs.filter((s) => {
+    const filtered = segs.filter((s) => {
       if (starredOnly && !s.starred) return false
       if (!q) return true
       return (s.text || '').toLowerCase().includes(q) || (s.speaker || '').toLowerCase().includes(q)
     })
+    return [...filtered].reverse()
   }, [activeMeeting?.segments, segFilter, starredOnly])
 
   const unpreparedProvider = useMemo(() => {
@@ -680,13 +966,22 @@ export function MeetingNotesView() {
   )
 
   const renderTopbar = () => h('header', { className: 'dmn-topbar' },
-    // Row 1: sidebar toggle, meeting title, record controls, timer, waveform, export
-    h('div', { className: 'dmn-topbar-row' },
+    // Row 1: compact history toggle, quick new, bold title, centered pill rec-dock, export
+    h('div', { className: 'dmn-topbar-main' },
       h('button', {
-        className: 'dmn-btn dmn-btn-icon',
+        className: `dmn-btn dmn-btn-pill dmn-btn-sm${sidebarOpen ? ' dmn-btn-primary' : ''}`,
         title: t('sidebar.meetings'),
         onClick: () => setSidebarOpen((v) => !v),
-      }, h(SidebarToggleIcon)),
+      },
+        h(SidebarToggleIcon),
+        t('sidebar.toggle'),
+        h('span', { className: 'dmn-btn-count' }, meetings.length),
+      ),
+      h('button', {
+        className: 'dmn-btn dmn-btn-pill dmn-btn-sm',
+        title: t('sidebar.new'),
+        onClick: () => void handleNewMeeting(),
+      }, `+ ${t('sidebar.new')}`),
       h('input', {
         className: 'dmn-title-input',
         value: titleDraft,
@@ -697,52 +992,49 @@ export function MeetingNotesView() {
         onKeyDown: (e) => { if (e.key === 'Enter') e.currentTarget.blur() },
       }),
 
-      // Recording controls
-      !isThisRecording && !isThisPaused
-        ? h('button', {
-            className: 'dmn-btn dmn-btn-record',
-            disabled: recState.status === 'recording' && recState.meetingId !== activeMeeting?.id,
-            onClick: () => void handleStartRecording(),
-          }, h(MicIcon), t('controls.start'))
-        : h(Fragment, null,
-            isThisRecording
-              ? h('button', { className: 'dmn-btn', onClick: () => void handlePauseRecording() }, t('controls.pause'))
-              : h('button', { className: 'dmn-btn dmn-btn-primary', onClick: () => void handleResumeRecording() }, t('controls.resume')),
-            h('button', { className: 'dmn-btn dmn-btn-record', onClick: () => void handleStopRecording() }, t('controls.stop')),
-          ),
-
-      // Status pill + elapsed timer + live waveform
-      h('span', { className: `dmn-status-pill${isThisRecording ? ' recording' : ''}` },
-        h('span', { className: 'dmn-dot' }),
-        h('span', null,
-          isThisRecording
-            ? t('controls.recording')
-            : isThisPaused
-              ? t('controls.paused')
-              : activeMeeting?.status === 'completed'
-                ? t('controls.completed')
-                : t('controls.idle'),
-        ),
-        h('span', { style: { fontFamily: 'var(--ds-font-family-code, monospace)' } }, formatElapsed(displayElapsedMs)),
-      ),
-
-      isThisRecording
-        ? h('div', { className: 'dmn-wave recording', 'aria-hidden': 'true' },
-            WAVE_WEIGHTS.map((w, idx) =>
-              h('span', {
-                key: idx,
-                className: 'dmn-wave-bar',
-                style: { height: `${Math.max(3, Math.round(4 + recState.level * 14 * w))}px` },
-              }),
+      // Unified pill recording dock
+      h('div', { className: `dmn-rec-dock${isThisRecording ? ' recording' : ''}` },
+        !isThisRecording && !isThisPaused
+          ? h(Fragment, null,
+              h('span', { className: 'dmn-rec-state' },
+                h('span', { className: 'dmn-dot', style: { color: '#94A3B8' } }),
+                h('span', { className: 'dmn-rec-timer' }, formatElapsed(displayElapsedMs)),
+              ),
+              h('button', {
+                className: 'dmn-btn dmn-btn-record',
+                disabled: recState.status === 'recording' && recState.meetingId !== activeMeeting?.id,
+                onClick: () => void handleStartRecording(),
+              }, h(MicIcon, { size: 13 }), t('controls.start')),
+            )
+          : h(Fragment, null,
+              h('span', { className: `dmn-rec-state${isThisRecording ? ' recording' : ''}` },
+                h('span', { className: 'dmn-dot' }),
+                h('span', null, isThisRecording ? t('controls.recording') : t('controls.paused')),
+              ),
+              h('span', { className: 'dmn-rec-timer' }, formatElapsed(displayElapsedMs)),
+              isThisRecording
+                ? h('div', { className: 'dmn-wave recording', 'aria-hidden': 'true' },
+                    WAVE_WEIGHTS.map((w, idx) =>
+                      h('span', {
+                        key: idx,
+                        className: 'dmn-wave-bar',
+                        style: { height: `${Math.max(3, Math.round(4 + recState.level * 14 * w))}px` },
+                      }),
+                    ),
+                  )
+                : null,
+              isThisRecording
+                ? h('button', { className: 'dmn-btn dmn-btn-pill dmn-btn-sm', onClick: () => void handlePauseRecording() }, t('controls.pause'))
+                : h('button', { className: 'dmn-btn dmn-btn-primary dmn-btn-pill dmn-btn-sm', onClick: () => void handleResumeRecording() }, t('controls.resume')),
+              h('button', { className: 'dmn-btn dmn-btn-stop-soft dmn-btn-sm', onClick: () => void handleStopRecording() }, t('controls.stop')),
             ),
-          )
-        : null,
+      ),
 
       // Export dropdown
       activeMeeting
         ? h('div', { className: 'dmn-dropdown-wrap' },
             h('button', {
-              className: 'dmn-btn',
+              className: 'dmn-btn dmn-btn-sm',
               onClick: () => setExportOpen((v) => !v),
             }, `${t('controls.export')} ▾`),
             exportOpen
@@ -780,26 +1072,30 @@ export function MeetingNotesView() {
         : null,
     ),
 
-    // Row 2: microphone selector, STT selector, language, system default LLM badge
-    h('div', { className: 'dmn-topbar-row' },
-      h('select', {
-        className: 'dmn-select',
-        value: selectedMic,
-        disabled: isThisRecording,
-        onChange: (e) => setSelectedMic(e.target.value),
-      },
-        h('option', { value: '' }, t('controls.micDefault')),
-        mics.map((mic) => h('option', { key: mic.deviceId, value: mic.deviceId }, mic.label)),
+    // Row 2: low-weight micro-pill selector bar
+    h('div', { className: 'dmn-topbar-meta' },
+      h('label', { className: 'dmn-pill-select' },
+        h(MicIcon, { size: 12 }),
+        h('select', {
+          value: selectedMic,
+          disabled: isThisRecording,
+          onChange: (e) => setSelectedMic(e.target.value),
+        },
+          h('option', { value: '' }, t('controls.micDefault')),
+          mics.map((mic) => h('option', { key: mic.deviceId, value: mic.deviceId }, mic.label)),
+        ),
       ),
 
-      h('select', {
-        className: 'dmn-select',
-        value: selectedSttProvider,
-        onChange: (e) => setSelectedSttProvider(e.target.value),
-      },
-        h('option', { value: 'auto' }, stt.available ? t('controls.sttAuto') : t('controls.sttMissing')),
-        (stt.providers || []).map((p) =>
-          h('option', { key: p.id, value: p.id }, `${p.name} (${p.preparation?.phase || 'unknown'})`),
+      h('label', { className: 'dmn-pill-select' },
+        h(MnWaveIcon),
+        h('select', {
+          value: selectedSttProvider,
+          onChange: (e) => setSelectedSttProvider(e.target.value),
+        },
+          h('option', { value: 'auto' }, stt.available ? t('controls.sttAuto') : t('controls.sttMissing')),
+          (stt.providers || []).map((p) =>
+            h('option', { key: p.id, value: p.id }, `${p.name} (${p.preparation?.phase || 'unknown'})`),
+          ),
         ),
       ),
 
@@ -810,64 +1106,73 @@ export function MeetingNotesView() {
           }, t('controls.prepareStt'))
         : null,
 
-      h('select', {
-        className: 'dmn-select',
-        value: selectedLang,
-        onChange: (e) => setSelectedLang(e.target.value),
-      },
-        h('option', { value: 'auto' }, t('controls.langAuto')),
-        h('option', { value: 'zh' }, t('controls.langZh')),
-        h('option', { value: 'en' }, t('controls.langEn')),
+      h('label', { className: 'dmn-pill-select' },
+        h(MnGlobeIcon),
+        h('select', {
+          value: selectedLang,
+          onChange: (e) => setSelectedLang(e.target.value),
+        },
+          h('option', { value: 'auto' }, t('controls.langAuto')),
+          h('option', { value: 'zh' }, t('controls.langZh')),
+          h('option', { value: 'en' }, t('controls.langEn')),
+        ),
       ),
 
-      h('select', {
-        className: 'dmn-select',
-        style: { marginLeft: 'auto', maxWidth: '280px' },
-        title: `${t('controls.modelBadge')}: ${selectedModel || defaultModel || t('controls.noModel')}`,
-        value: selectedModel,
-        onChange: (e) => void handleSelectModel(e.target.value),
-      },
-        h('option', { value: '' },
-          `${t('controls.modelBadge')}: ${t('controls.modelFollowSystem')}${defaultModel ? ` (${defaultModel})` : ''}`,
-        ),
-        modelGroups.map((group) =>
-          h('optgroup', { key: group.providerId, label: group.providerName },
-            group.models.map((m) =>
-              h('option', { key: m.route, value: m.route },
-                m.name !== m.id ? `${m.name} (${m.id})` : m.route,
+      h('label', { className: 'dmn-pill-select', style: { marginLeft: 'auto' } },
+        h(MnModelSparkIcon),
+        h('select', {
+          title: `${t('controls.modelBadge')}: ${selectedModel || defaultModel || t('controls.noModel')}`,
+          value: selectedModel,
+          onChange: (e) => void handleSelectModel(e.target.value),
+        },
+          h('option', { value: '' },
+            `${t('controls.modelFollowSystem')}${defaultModel ? ` (${defaultModel})` : ''}`,
+          ),
+          modelGroups.map((group) =>
+            h('optgroup', { key: group.providerId, label: group.providerName },
+              group.models.map((m) =>
+                h('option', { key: m.route, value: m.route },
+                  m.name !== m.id ? `${m.name} (${m.id})` : m.route,
+                ),
               ),
             ),
           ),
+          selectedModel && !modelGroups.some((g) => g.models.some((m) => m.route === selectedModel))
+            ? h('option', { value: selectedModel }, selectedModel)
+            : null,
         ),
-        selectedModel && !modelGroups.some((g) => g.models.some((m) => m.route === selectedModel))
-          ? h('option', { value: selectedModel }, selectedModel)
-          : null,
       ),
     ),
   )
 
-  const renderTranscriptPane = () => h('section', { className: 'dmn-pane dmn-pane-left' },
+  const renderTranscriptPane = () => h('section', { className: 'dmn-pane' },
     h('div', { className: 'dmn-pane-head' },
-      h('span', { className: 'dmn-pane-title' }, t('transcript.title')),
-      h('input', {
-        className: 'dmn-input',
-        style: { width: '130px' },
-        value: speakerTag,
-        onChange: (e) => setSpeakerTag(e.target.value),
-        placeholder: t('transcript.speakerPlaceholder'),
-      }),
-      h('input', {
-        className: 'dmn-input',
-        style: { flex: 1, minWidth: '110px' },
-        type: 'search',
-        value: segFilter,
-        onChange: (e) => setSegFilter(e.target.value),
-        placeholder: t('transcript.search'),
-      }),
-      h('button', {
-        className: `dmn-btn dmn-btn-sm${starredOnly ? ' dmn-btn-primary' : ''}`,
-        onClick: () => setStarredOnly((v) => !v),
-      }, `★ ${t('transcript.starredOnly')}`),
+      h('div', { className: 'dmn-pane-head-row' },
+        h('span', { className: 'dmn-pane-title' }, t('transcript.title')),
+        h('input', {
+          className: 'dmn-input',
+          style: { marginLeft: 'auto', width: '124px', padding: '3px 8px', fontSize: '11.5px', borderColor: 'var(--dmn-border)' },
+          value: speakerTag,
+          onChange: (e) => setSpeakerTag(e.target.value),
+          placeholder: t('transcript.speakerPlaceholder'),
+        }),
+      ),
+      h('div', { className: 'dmn-pane-head-row' },
+        h('div', { className: 'dmn-search-wrap' },
+          h('span', { className: 'dmn-search-icon' }, h(MnSearchIcon)),
+          h('input', {
+            className: 'dmn-input dmn-search-input',
+            type: 'search',
+            value: segFilter,
+            onChange: (e) => setSegFilter(e.target.value),
+            placeholder: t('transcript.search'),
+          }),
+        ),
+        h('button', {
+          className: `dmn-star-pill${starredOnly ? ' active' : ''}`,
+          onClick: () => setStarredOnly((v) => !v),
+        }, `★ ${t('transcript.starredOnly')}`),
+      ),
     ),
 
     h('div', { className: 'dmn-scroll', ref: transcriptScrollRef },
@@ -906,6 +1211,12 @@ export function MeetingNotesView() {
                       },
                     }, seg.speaker || `+ ${t('transcript.editSpeaker')}`),
                 h('span', { className: 'dmn-seg-actions' },
+                  h('button', {
+                    className: 'dmn-btn dmn-btn-sm',
+                    title: t('transcript.lookupKb'),
+                    disabled: assistBusy,
+                    onClick: () => void handleLookupSegment(seg),
+                  }, t('transcript.lookupKb')),
                   h('button', {
                     className: 'dmn-btn dmn-btn-sm',
                     title: t('transcript.star'),
@@ -973,43 +1284,48 @@ export function MeetingNotesView() {
     ),
 
     h('div', { className: 'dmn-seg-footer' },
-      h('span', null,
+      h('span', { style: { display: 'inline-flex', alignItems: 'center' } },
         recState.pendingChunks > 0
           ? `${t('transcript.transcribing')} ${recState.pendingChunks} ${t('transcript.chunks')}`
-          : `${(activeMeeting?.segments || []).length} ${t('sidebar.segments')}`,
+          : h(Fragment, null,
+              h('span', { className: 'dmn-live-dot' }),
+              `${(activeMeeting?.segments || []).length} ${t('sidebar.segments')} · ${isThisRecording ? t('transcript.listeningFooter') : t('controls.idle')}`,
+            ),
       ),
       activeMeeting?.summaryModel
-        ? h('span', null, `${t('summary.updatedAt')}: ${new Date(activeMeeting.summaryUpdatedAt).toLocaleTimeString()}`)
+        ? h('span', null, `${t('summary.updatedAt')} ${new Date(activeMeeting.summaryUpdatedAt).toLocaleTimeString()}`)
         : null,
     ),
   )
 
   const renderSummaryTab = () => {
     const s = activeMeeting?.summary
-    return h('div', { className: 'dmn-pane', style: { flex: 1 } },
-      h('div', { className: 'dmn-pane-head' },
+    return h('div', { className: 'dmn-pane', style: { flex: 1, border: 'none', borderRadius: 0, boxShadow: 'none', background: 'transparent' } },
+      h('div', { className: 'dmn-pane-toolbar' },
         h('button', {
-          className: `dmn-btn dmn-btn-sm${summaryView === 'live' ? ' dmn-btn-primary' : ''}`,
+          className: `dmn-btn dmn-btn-ghost dmn-btn-sm${summaryView === 'live' ? ' dmn-btn-primary' : ''}`,
+          style: summaryView === 'live' ? { background: 'var(--dmn-indigo-soft)', color: 'var(--dmn-indigo)' } : undefined,
           onClick: () => setSummaryView('live'),
         }, t('summary.viewLive')),
         h('button', {
-          className: `dmn-btn dmn-btn-sm${summaryView === 'minutes' ? ' dmn-btn-primary' : ''}`,
+          className: `dmn-btn dmn-btn-ghost dmn-btn-sm${summaryView === 'minutes' ? ' dmn-btn-primary' : ''}`,
+          style: summaryView === 'minutes' ? { background: 'var(--dmn-indigo-soft)', color: 'var(--dmn-indigo)' } : undefined,
           onClick: () => setSummaryView('minutes'),
         }, t('summary.viewMinutes')),
-        h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '6px' } },
+        h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '2px', flexWrap: 'wrap' } },
           h('button', {
-            className: 'dmn-btn dmn-btn-sm',
+            className: 'dmn-btn dmn-btn-ghost dmn-btn-sm',
             disabled: !activeMeeting || summaryBusy || !(activeMeeting.segments || []).length,
             onClick: () => void handleRefreshSummary(),
-          }, summaryBusy ? t('summary.refreshing') : t('summary.refresh')),
+          }, summaryBusy ? t('summary.refreshing') : `↻ ${t('summary.refresh')}`),
           h('button', {
-            className: 'dmn-btn dmn-btn-primary dmn-btn-sm',
+            className: 'dmn-btn dmn-btn-ghost dmn-btn-sm',
             disabled: !activeMeeting || minutesBusy || (!(activeMeeting.segments || []).length && !(activeMeeting.notes || []).length),
             onClick: () => void handleGenerateMinutes(),
-          }, minutesBusy ? t('summary.generatingMinutes') : t('summary.genMinutes')),
+          }, minutesBusy ? t('summary.generatingMinutes') : `✦ ${t('summary.genMinutes')}`),
           summaryView === 'minutes' && activeMeeting?.finalMinutes && !editingMinutes
             ? h('button', {
-                className: 'dmn-btn dmn-btn-sm',
+                className: 'dmn-btn dmn-btn-ghost dmn-btn-sm',
                 onClick: () => {
                   setEditingMinutesText(activeMeeting.finalMinutes || '')
                   setEditingMinutes(true)
@@ -1018,13 +1334,13 @@ export function MeetingNotesView() {
             : null,
           summaryView === 'minutes' && activeMeeting?.previousFinalMinutes
             ? h('button', {
-                className: 'dmn-btn dmn-btn-sm',
+                className: 'dmn-btn dmn-btn-ghost dmn-btn-sm',
                 disabled: minutesBusy,
                 onClick: () => void handleUndoMinutes(),
               }, t('minutes.undo'))
             : null,
           h('button', {
-            className: 'dmn-btn dmn-btn-sm',
+            className: 'dmn-btn dmn-btn-ghost dmn-btn-sm',
             disabled: !activeMeeting,
             onClick: () => void handleCopySummary(),
           }, copiedFlag ? t('summary.copied') : t('summary.copy')),
@@ -1096,12 +1412,15 @@ export function MeetingNotesView() {
                   Array.isArray(s.actionItems) && s.actionItems.length > 0
                     ? h('div', { className: 'dmn-card' },
                         h('div', { className: 'dmn-card-title' }, t('summary.actions')),
-                        h('ul', { className: 'dmn-list' },
+                        h('ul', { className: 'dmn-action-list' },
                           s.actionItems.map((item, i) =>
-                            h('li', { key: i },
-                              item.task,
-                              item.owner ? h('span', { className: 'dmn-badge', style: { marginLeft: '6px' } }, `@${item.owner}`) : null,
-                              item.due ? h('span', { className: 'dmn-badge', style: { marginLeft: '4px' } }, item.due) : null,
+                            h('li', { key: i, className: 'dmn-action-item' },
+                              h('span', { className: 'dmn-action-check' }),
+                              h('span', null,
+                                item.task,
+                                item.owner ? h('span', { className: 'dmn-badge', style: { marginLeft: '6px' } }, item.owner) : null,
+                                item.due ? h('span', { className: 'dmn-badge', style: { marginLeft: '4px' } }, item.due) : null,
+                              ),
                             ),
                           ),
                         ),
@@ -1135,11 +1454,11 @@ export function MeetingNotesView() {
     )
   }
 
-  const renderNotesTab = () => h('div', { className: 'dmn-pane', style: { flex: 1 } },
+  const renderNotesTab = () => h('div', { className: 'dmn-pane', style: { flex: 1, border: 'none', borderRadius: 0, boxShadow: 'none', background: 'transparent' } },
     h('div', { className: 'dmn-scroll' },
       !activeMeeting || (activeMeeting.notes || []).length === 0
         ? h('div', { className: 'dmn-empty' }, t('notes.empty'))
-        : (activeMeeting.notes || []).map((note) =>
+        : [...(activeMeeting.notes || [])].reverse().map((note) =>
             h('div', { key: note.id, className: 'dmn-card' },
               h('div', { className: 'dmn-seg-meta' },
                 h('span', { className: 'dmn-seg-time' }, formatElapsed(note.offsetMs || 0)),
@@ -1183,7 +1502,7 @@ export function MeetingNotesView() {
     ),
   )
 
-  const renderAskTab = () => h('div', { className: 'dmn-pane', style: { flex: 1 } },
+  const renderAskTab = () => h('div', { className: 'dmn-pane', style: { flex: 1, border: 'none', borderRadius: 0, boxShadow: 'none', background: 'transparent' } },
     h('div', { className: 'dmn-scroll' },
       h('div', { className: 'dmn-chips' },
         ['ask.chip1', 'ask.chip2', 'ask.chip3', 'ask.chip4'].map((k) =>
@@ -1197,7 +1516,7 @@ export function MeetingNotesView() {
       ),
       !activeMeeting || (activeMeeting.qa || []).length === 0
         ? h('div', { className: 'dmn-empty' }, t('ask.empty'))
-        : (activeMeeting.qa || []).map((item) =>
+        : [...(activeMeeting.qa || [])].reverse().map((item) =>
             h('div', { key: item.id, className: 'dmn-card' },
               h('div', { className: 'dmn-qa-q' }, `Q: ${item.question}`),
               h('div', { className: 'dmn-qa-a' }, item.answer),
@@ -1230,6 +1549,120 @@ export function MeetingNotesView() {
   const renderSettingsTab = () => {
     const draft = settingsDraft || settings
     return h('div', { className: 'dmn-scroll' },
+      h('div', { className: 'dmn-card', style: { display: 'flex', flexDirection: 'column', gap: '9px', borderColor: 'rgba(2, 132, 199, 0.25)' } },
+        h('div', { className: 'dmn-card-title', style: { color: '#0369A1', marginBottom: '2px' } }, t('settings.remoteKbTitle')),
+        h('p', { style: { margin: 0, fontSize: '11.5px', color: 'var(--dmn-text-2)', lineHeight: 1.55 } },
+          t('settings.remoteKbHint'),
+        ),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 500 } },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(draft.remoteKbEnabled),
+            onChange: (e) => setSettingsDraft({ ...draft, remoteKbEnabled: e.target.checked }),
+          }),
+          h('span', null, t('settings.remoteKbEnable')),
+        ),
+        h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbUrl')),
+          h('input', {
+            className: 'dmn-input',
+            type: 'url',
+            value: draft.remoteKbUrl || '',
+            placeholder: t('settings.remoteKbUrlPlaceholder'),
+            onChange: (e) => setSettingsDraft({ ...draft, remoteKbUrl: e.target.value }),
+          }),
+        ),
+        h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } },
+            `${t('settings.remoteKbApiKey')}${draft.remoteKbHasKey ? `（${t('settings.remoteParserKeySaved')}${draft.remoteKbApiKeyHint}）` : ''}`,
+          ),
+          h('div', { style: { display: 'flex', gap: '6px' } },
+            h('input', {
+              className: 'dmn-input',
+              style: { flex: 1 },
+              type: 'password',
+              autoComplete: 'off',
+              value: remoteKbKeyDraft,
+              placeholder: draft.remoteKbHasKey ? t('settings.remoteParserKeyKeep') : 'sk-...',
+              onChange: (e) => setRemoteKbKeyDraft(e.target.value),
+            }),
+            draft.remoteKbHasKey
+              ? h('button', {
+                  className: 'dmn-btn dmn-btn-sm',
+                  onClick: () => void handleSaveSettings({ clearRemoteKbApiKey: true }),
+                }, t('settings.remoteParserClearKey'))
+              : null,
+          ),
+        ),
+        h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbAuthHeader')),
+            h('input', {
+              className: 'dmn-input',
+              value: draft.remoteKbAuthHeader || 'Authorization',
+              onChange: (e) => setSettingsDraft({ ...draft, remoteKbAuthHeader: e.target.value }),
+            }),
+          ),
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbTopK')),
+            h('input', {
+              className: 'dmn-input',
+              type: 'number',
+              min: 1,
+              max: 15,
+              value: draft.remoteKbTopK ?? 5,
+              onChange: (e) => setSettingsDraft({ ...draft, remoteKbTopK: Number(e.target.value) || 5 }),
+            }),
+          ),
+        ),
+        h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbMode')),
+            h('select', {
+              className: 'dmn-select',
+              value: draft.remoteKbMode || 'hybrid',
+              onChange: (e) => setSettingsDraft({ ...draft, remoteKbMode: e.target.value }),
+            },
+              h('option', { value: 'hybrid' }, t('settings.remoteKbModeHybrid')),
+              h('option', { value: 'vector' }, t('settings.remoteKbModeVector')),
+              h('option', { value: 'keyword' }, t('settings.remoteKbModeKeyword')),
+            ),
+          ),
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h('span', { style: { fontSize: '11.5px', color: 'var(--dmn-text-2)' } }, t('settings.remoteKbPriority')),
+            h('select', {
+              className: 'dmn-select',
+              value: draft.remoteKbPriority || 'merge',
+              onChange: (e) => setSettingsDraft({ ...draft, remoteKbPriority: e.target.value }),
+            },
+              h('option', { value: 'merge' }, t('settings.remoteKbPriorityMerge')),
+              h('option', { value: 'local_first' }, t('settings.remoteKbPriorityLocalFirst')),
+              h('option', { value: 'remote_only' }, t('settings.remoteKbPriorityRemoteOnly')),
+            ),
+          ),
+        ),
+        h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', paddingTop: '2px' } },
+          h('button', {
+            className: 'dmn-btn dmn-btn-primary dmn-btn-sm',
+            onClick: () => void handleSaveSettings(),
+          }, t('settings.save')),
+          h('button', {
+            className: 'dmn-btn dmn-btn-sm',
+            disabled: remoteKbTestBusy || !draft.remoteKbUrl,
+            onClick: () => void handleTestRemoteKb(),
+          }, remoteKbTestBusy ? t('settings.remoteKbTesting') : t('settings.remoteKbTest')),
+          settingsSavedMsg ? h('span', { style: { fontSize: '11.5px', color: '#16a34a' } }, settingsSavedMsg) : null,
+          remoteKbTestMsg
+            ? h('span', {
+                style: {
+                  fontSize: '11.5px',
+                  color: remoteKbTestMsg.ok ? '#15803d' : '#dc2626',
+                },
+              }, remoteKbTestMsg.text)
+            : null,
+        ),
+      ),
+
       h('div', { className: 'dmn-card' },
         h('div', { className: 'dmn-card-title' }, t('settings.glossaryTitle')),
         h('p', { style: { margin: '0 0 8px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #57606a)' } },
@@ -1290,6 +1723,132 @@ export function MeetingNotesView() {
           h('button', { className: 'dmn-btn dmn-btn-primary dmn-btn-sm', onClick: () => void handleSaveSettings() }, t('settings.save')),
         ),
       ),
+
+      h('div', { className: 'dmn-card', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        h('div', { className: 'dmn-card-title' }, t('settings.kbTitle')),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' } },
+          h('input', {
+            type: 'checkbox',
+            checked: draft.autoKbAssist !== false,
+            onChange: (e) => setSettingsDraft({ ...draft, autoKbAssist: e.target.checked }),
+          }),
+          h('span', null, t('settings.kbAutoDefault')),
+        ),
+        h('label', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+          h('span', null, t('settings.kbCooldownSec')),
+          h('input', {
+            className: 'dmn-input',
+            type: 'number',
+            min: 1,
+            max: 120,
+            style: { width: '84px' },
+            value: draft.kbAssistCooldownSec ?? 2,
+            onChange: (e) => setSettingsDraft({ ...draft, kbAssistCooldownSec: Number(e.target.value) || 2 }),
+          }),
+        ),
+
+        h('div', { style: { borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.16))', paddingTop: '10px' } },
+          h('div', { style: { fontWeight: 600, fontSize: '12px', marginBottom: '4px' } }, t('settings.remoteParserTitle')),
+          h('p', { style: { margin: '0 0 8px', fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary, #57606a)' } },
+            t('settings.remoteParserHint'),
+          ),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: Boolean(draft.remoteParserEnabled),
+                onChange: (e) => setSettingsDraft({ ...draft, remoteParserEnabled: e.target.checked }),
+              }),
+              h('span', null, t('settings.remoteParserEnable')),
+            ),
+            h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              h('span', { style: { fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary, #57606a)' } }, t('settings.remoteParserUrl')),
+              h('input', {
+                className: 'dmn-input',
+                type: 'url',
+                value: draft.remoteParserUrl || '',
+                placeholder: t('settings.remoteParserUrlPlaceholder'),
+                onChange: (e) => setSettingsDraft({ ...draft, remoteParserUrl: e.target.value }),
+              }),
+            ),
+            h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              h('span', { style: { fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary, #57606a)' } },
+                `${t('settings.remoteParserApiKey')}${draft.remoteParserHasKey ? `（${t('settings.remoteParserKeySaved')}${draft.remoteParserApiKeyHint}）` : ''}`,
+              ),
+              h('div', { style: { display: 'flex', gap: '6px' } },
+                h('input', {
+                  className: 'dmn-input',
+                  style: { flex: 1 },
+                  type: 'password',
+                  autoComplete: 'off',
+                  value: remoteKeyDraft,
+                  placeholder: draft.remoteParserHasKey ? t('settings.remoteParserKeyKeep') : 'sk-...',
+                  onChange: (e) => setRemoteKeyDraft(e.target.value),
+                }),
+                draft.remoteParserHasKey
+                  ? h('button', {
+                      className: 'dmn-btn dmn-btn-sm',
+                      onClick: () => void handleSaveSettings({ clearRemoteParserApiKey: true }),
+                    }, t('settings.remoteParserClearKey'))
+                  : null,
+              ),
+            ),
+            h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('span', { style: { fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary, #57606a)' } }, t('settings.remoteParserAuthHeader')),
+                h('input', {
+                  className: 'dmn-input',
+                  value: draft.remoteParserAuthHeader || 'Authorization',
+                  onChange: (e) => setSettingsDraft({ ...draft, remoteParserAuthHeader: e.target.value }),
+                }),
+              ),
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('span', { style: { fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary, #57606a)' } }, t('settings.remoteParserFormat')),
+                h('select', {
+                  className: 'dmn-select',
+                  value: draft.remoteParserFormat || 'multipart',
+                  onChange: (e) => setSettingsDraft({ ...draft, remoteParserFormat: e.target.value }),
+                },
+                  h('option', { value: 'multipart' }, t('settings.remoteParserFormatMultipart')),
+                  h('option', { value: 'json' }, t('settings.remoteParserFormatJson')),
+                ),
+              ),
+            ),
+            h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              h('span', { style: { fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary, #57606a)' } }, t('settings.remoteParserMode')),
+              h('select', {
+                className: 'dmn-select',
+                value: draft.remoteParserMode || 'fallback',
+                onChange: (e) => setSettingsDraft({ ...draft, remoteParserMode: e.target.value }),
+              },
+                h('option', { value: 'fallback' }, t('settings.remoteParserModeFallback')),
+                h('option', { value: 'always' }, t('settings.remoteParserModeAlways')),
+              ),
+            ),
+            h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+              h('button', {
+                className: 'dmn-btn dmn-btn-primary dmn-btn-sm',
+                onClick: () => void handleSaveSettings(),
+              }, t('settings.save')),
+              h('button', {
+                className: 'dmn-btn dmn-btn-sm',
+                disabled: remoteTestBusy || !draft.remoteParserUrl,
+                onClick: () => void handleTestRemoteParser(),
+              }, remoteTestBusy ? t('settings.remoteParserTesting') : t('settings.remoteParserTest')),
+              remoteTestMsg
+                ? h('span', {
+                    style: {
+                      fontSize: '11.5px',
+                      color: remoteTestMsg.ok
+                        ? 'var(--dsw-alias-state-success-primary, #16a34a)'
+                        : 'var(--dsw-alias-state-error-primary, #dc2626)',
+                    },
+                  }, remoteTestMsg.text)
+                : null,
+            ),
+          ),
+        ),
+      ),
     )
   }
 
@@ -1303,21 +1862,68 @@ export function MeetingNotesView() {
             h('button', { className: 'dmn-btn dmn-btn-sm', onClick: () => setBanner(null) }, '×'),
           )
         : null,
-      h('div', { className: 'dmn-body' },
+      h('div', {
+        ref: bodyRef,
+        className: 'dmn-body',
+        style: {
+          '--dmn-c1': `${paneRatios[0]}fr`,
+          '--dmn-c2': `${paneRatios[1]}fr`,
+          '--dmn-c3': `${paneRatios[2]}fr`,
+        },
+      },
         renderTranscriptPane(),
-        h('section', { className: 'dmn-pane' },
-          h('div', { className: 'dmn-tabs' },
-            [
-              ['summary', t('tab.summary')],
-              ['notes', `${t('tab.notes')}${activeMeeting?.notes?.length ? ` (${activeMeeting.notes.length})` : ''}`],
-              ['ask', t('tab.ask')],
-              ['settings', t('tab.settings')],
-            ].map(([id, label]) =>
-              h('button', {
-                key: id,
-                className: `dmn-tab${rightTab === id ? ' active' : ''}`,
-                onClick: () => setRightTab(id),
-              }, label),
+        h('div', {
+          className: `dmn-splitter${draggingSplitter === 0 ? ' dragging' : ''}`,
+          role: 'separator',
+          'aria-orientation': 'vertical',
+          title: t('layout.resizeHint'),
+          onPointerDown: (ev) => startSplitDrag(0, ev),
+          onDoubleClick: resetPaneRatios,
+        }, h('span', { className: 'dmn-splitter-bar' })),
+        h('section', { className: 'dmn-pane dmn-pane-assistant', 'data-dsh-panel': 'meeting-assistant' },
+          h(KbAssistantPane, {
+            activeMeeting,
+            setActiveMeeting,
+            settings,
+            onOpenSettings: () => setRightTab('settings'),
+            packs,
+            setPacks,
+            selectedModel,
+            assistBusy,
+            setAssistBusy,
+            isRecording: Boolean(isThisRecording),
+            showBanner,
+          }),
+        ),
+        h('div', {
+          className: `dmn-splitter${draggingSplitter === 1 ? ' dragging' : ''}`,
+          role: 'separator',
+          'aria-orientation': 'vertical',
+          title: t('layout.resizeHint'),
+          onPointerDown: (ev) => startSplitDrag(1, ev),
+          onDoubleClick: resetPaneRatios,
+        }, h('span', { className: 'dmn-splitter-bar' })),
+        h('section', { className: 'dmn-pane dmn-pane-right' },
+          h('div', { className: 'dmn-pane-head', style: { borderBottom: 'none', paddingBottom: '8px' } },
+            h('span', { className: 'dmn-pane-title' }, t('right.title')),
+          ),
+          h('div', { className: 'dmn-seg-tabs-wrap' },
+            h('div', { className: 'dmn-seg-tabs' },
+              [
+                ['summary', t('tab.summary'), 0],
+                ['notes', t('tab.notes'), (activeMeeting?.notes || []).length],
+                ['ask', t('tab.ask'), 0],
+                ['settings', t('tab.settings'), 0],
+              ].map(([id, label, count]) =>
+                h('button', {
+                  key: id,
+                  className: `dmn-seg-tab${rightTab === id ? ' active' : ''}`,
+                  onClick: () => setRightTab(id),
+                },
+                  label,
+                  count > 0 ? h('span', { style: { opacity: 0.65, fontSize: '10.5px' } }, count) : null,
+                ),
+              ),
             ),
           ),
           rightTab === 'summary' ? renderSummaryTab()

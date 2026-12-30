@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
+import { deflateRawSync } from 'node:zlib'
 import vm from 'node:vm'
 
 import { applyGlossary, parseGlossaryRules } from '../src/shared/glossary.js'
@@ -14,6 +15,21 @@ import { isMeaningfulTranscript, transcribeAudioChunk, validateCanonicalWave } f
 import { askAboutMeeting, generateFinalMinutes, generateLiveSummary, listAvailableModels, parseSummaryJson, reviseFinalMinutes } from '../src/host/llm.js'
 import { createMeetingRoutes } from '../src/host/routes.js'
 import { buildMeetingTools } from '../src/host/tools.js'
+import { parseDocument, testRemoteParser } from '../src/host/kbParser.js'
+import { resolveRemoteKbUrls, searchRemoteKb, testRemoteKb } from '../src/host/remoteKb.js'
+import {
+  buildKbVocabulary,
+  chunkDocumentSections,
+  correctTranscriptWithDomainTerms,
+  createKbSearchIndex,
+  detectQuestionSignal,
+  extractDomainTerms,
+  isDuplicateQuery,
+  searchKbChunks,
+  selectKbContext,
+  selectKbContextFromIndex,
+} from '../src/host/kbIndex.js'
+import { charToPinyin, textToPinyinList, toFuzzyPinyin } from '../src/shared/pinyin.js'
 
 test('glossary parser handles arrows, equals, multi-variants, comments, and longest-first order', () => {
   const rules = parseGlossaryRules(`
@@ -298,4 +314,903 @@ test('Built client bundle loads cleanly under window.__ModuleLoader__ and regist
   ])
   assert.equal(formatElapsed(3661000), '01:01:01')
   assert.equal(formatSrtTime(65432), '00:01:05,432')
+  // 确认独立「会议助手」面板已打包且历史栏默认收起
+  assert.match(bundleCode, /meeting-assistant/)
+  assert.match(bundleCode, /会议助手/)
+  assert.match(bundleCode, /资料库没有该资料/)
+  assert.match(bundleCode, /useState\(false\)/)
+  assert.match(bundleCode, /\[\.\.\.filtered\]\.reverse\(\)/)
+})
+
+function buildTestZip(fileMap) {
+  const localParts = []
+  const centralParts = []
+  let offset = 0
+
+  for (const [entryName, content] of Object.entries(fileMap)) {
+    const nameBuf = Buffer.from(entryName, 'utf8')
+    const rawBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8')
+    const compressed = deflateRawSync(rawBuf)
+
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0, 6)
+    local.writeUInt16LE(8, 8)
+    local.writeUInt16LE(0, 10)
+    local.writeUInt16LE(0, 12)
+    local.writeUInt32LE(0, 14)
+    local.writeUInt32LE(compressed.length, 18)
+    local.writeUInt32LE(rawBuf.length, 22)
+    local.writeUInt16LE(nameBuf.length, 26)
+    local.writeUInt16LE(0, 28)
+    localParts.push(local, nameBuf, compressed)
+
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0, 8)
+    central.writeUInt16LE(8, 10)
+    central.writeUInt16LE(0, 12)
+    central.writeUInt16LE(0, 14)
+    central.writeUInt32LE(0, 16)
+    central.writeUInt32LE(compressed.length, 20)
+    central.writeUInt32LE(rawBuf.length, 24)
+    central.writeUInt16LE(nameBuf.length, 28)
+    central.writeUInt16LE(0, 30)
+    central.writeUInt16LE(0, 32)
+    central.writeUInt16LE(0, 34)
+    central.writeUInt16LE(0, 36)
+    central.writeUInt32LE(0, 38)
+    central.writeUInt32LE(offset, 42)
+    centralParts.push(central, nameBuf)
+
+    offset += local.length + nameBuf.length + compressed.length
+  }
+
+  const cdBuf = Buffer.concat(centralParts)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(Object.keys(fileMap).length, 8)
+  eocd.writeUInt16LE(Object.keys(fileMap).length, 10)
+  eocd.writeUInt32LE(cdBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+
+  return Buffer.concat([...localParts, cdBuf, eocd])
+}
+
+test('kbParser extracts DOCX/XLSX/PPTX, detects scanned PDF, and handles GB18030 CSV', async () => {
+  const docxBuf = buildTestZip({
+    'word/document.xml': '<w:document><w:body><w:p><w:r><w:t>项目总投资 8500 万元</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>开工日期</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>2027-06-15</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
+  })
+  const docx = await parseDocument({ name: '可研摘要.docx', buffer: docxBuf })
+  assert.equal(docx.source, 'local')
+  assert.match(docx.sections[0].text, /8500 万元/)
+  assert.match(docx.sections[0].text, /开工日期 \| 2027-06-15/)
+
+  const xlsxBuf = buildTestZip({
+    'xl/sharedStrings.xml': '<sst><si><t>设备名称</t></si><si><t>报价(万元)</t></si><si><t>铸轧机</t></si></sst>',
+    'xl/workbook.xml': '<workbook><sheets><sheet name="预算清单" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/worksheets/sheet1.xml': '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>3200</v></c></row></sheetData></worksheet>',
+  })
+  const xlsx = await parseDocument({ name: '设备表.xlsx', buffer: xlsxBuf })
+  assert.equal(xlsx.sections[0].label, 'Sheet: 预算清单')
+  assert.match(xlsx.sections[0].text, /铸轧机 \| 3200/)
+
+  const pptxBuf = buildTestZip({
+    'ppt/slides/slide1.xml': '<p:sld><a:p><a:r><a:t>第一页：一期产能 8 万吨</a:t></a:r></a:p></p:sld>',
+    'ppt/slides/slide2.xml': '<p:sld><a:p><a:r><a:t>第二页：二期规划 12 万吨</a:t></a:r></a:p></p:sld>',
+  })
+  const pptx = await parseDocument({ name: '汇报.pptx', buffer: pptxBuf })
+  assert.equal(pptx.sections.length, 2)
+  assert.equal(pptx.sections[1].label, '第2页')
+  assert.match(pptx.sections[1].text, /12 万吨/)
+
+  // 构造最小无文本 PDF，确认标记 scannedLikely
+  const blankPdf = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n', 'latin1')
+  const pdf = await parseDocument({ name: '扫描件.pdf', buffer: blankPdf })
+  assert.equal(pdf.scannedLikely, true)
+  assert.match(pdf.warning, /扫描版/)
+
+  // GBK/GB18030 中文 CSV 解码（"姓名,报价\n张三,500"）
+  const gb18030Bytes = Buffer.from([
+    0xd0, 0xd5, 0xc3, 0xfb, 0x2c, 0xb1, 0xa8, 0xbc, 0xdb, 0x0a,
+    0xd5, 0xc5, 0xc8, 0xfd, 0x2c, 0x35, 0x30, 0x30,
+  ])
+  const csv = await parseDocument({ name: '清单.csv', buffer: gb18030Bytes })
+  assert.match(csv.sections[0].text, /张三,500/)
+})
+
+test('kbParser supports remote parser API fallback/always modes and testRemoteParser without exposing keys', async () => {
+  const seenAuth = []
+  const remoteServer = createServer(async (req, res) => {
+    seenAuth.push(`${req.method}:${req.headers['x-api-key'] || req.headers.authorization || ''}`)
+    if (req.method === 'HEAD') {
+      res.writeHead(405)
+      return res.end()
+    }
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true }))
+    }
+    // 消费请求体
+    for await (const _ of req) {}
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      pages: [
+        { page: 1, markdown: '远程OCR提取：合同违约金为每日千分之五，上限 10%。' },
+      ],
+    }))
+  })
+  await new Promise((resolve) => remoteServer.listen(0, '127.0.0.1', resolve))
+  const { port } = remoteServer.address()
+  const remoteUrl = `http://127.0.0.1:${port}/parse`
+
+  try {
+    const settings = {
+      remoteParserEnabled: true,
+      remoteParserUrl: remoteUrl,
+      remoteParserApiKey: 'secret-test-token-1234',
+      remoteParserAuthHeader: 'Authorization',
+      remoteParserMode: 'fallback',
+      remoteParserFormat: 'multipart',
+    }
+    const testRes = await testRemoteParser(settings)
+    assert.equal(testRes.ok, true)
+    assert.equal(testRes.status, 200)
+    assert.ok(!JSON.stringify(testRes).includes('secret-test-token-1234'))
+
+    // 扫描版 PDF 在 fallback 模式下自动走远程解析
+    const blankPdf = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n', 'latin1')
+    const parsed = await parseDocument({ name: '盖章合同.pdf', mimeType: 'application/pdf', buffer: blankPdf }, settings)
+    assert.equal(parsed.source, 'remote')
+    assert.equal(parsed.scannedLikely, false)
+    assert.match(parsed.sections[0].text, /千分之五/)
+    assert.ok(seenAuth.some((h) => h === 'POST:Bearer secret-test-token-1234'))
+
+    // always 模式即使本地 TXT 也优先走远程
+    const alwaysParsed = await parseDocument(
+      { name: '说明.txt', mimeType: 'text/plain', buffer: Buffer.from('本地文字', 'utf8') },
+      { ...settings, remoteParserMode: 'always', remoteParserFormat: 'json', remoteParserAuthHeader: 'X-Api-Key' },
+    )
+    assert.equal(alwaysParsed.source, 'remote')
+    assert.ok(seenAuth.some((h) => h === 'POST:secret-test-token-1234'))
+  } finally {
+    remoteServer.close()
+  }
+})
+
+test('kbIndex handles full vs BM25 retrieval, question pre-filter, and 45s deduplication', () => {
+  const smallChunks = chunkDocumentSections('doc1', '报价单.md', [
+    { label: '报价', text: '一期铸轧线设备报价为 3200 万元，交货周期 180 天，质保期 24 个月。' },
+  ])
+  const fullCtx = selectKbContext([{ id: 'doc1', name: '报价单.md', chunks: smallChunks }], '质保期多久')
+  assert.equal(fullCtx.mode, 'full')
+  assert.equal(fullCtx.refs[0].refId, 'R1')
+
+  // 构造超过 12,000 字的多文档触发 BM25
+  const filler = '本段为背景通用说明文字，描述行业常规管理流程与会议纪要归档要求。'.repeat(22)
+  const bigDocs = []
+  for (let i = 1; i <= 24; i++) {
+    const body = i === 17
+      ? '核心合同条款：保证金缴纳起始时间为 2027年06月15日，金额 1500 万元。'
+      : `${filler} 编号${i}`
+    bigDocs.push({
+      id: `d${i}`,
+      name: `文档${i}.txt`,
+      chunks: chunkDocumentSections(`d${i}`, `文档${i}.txt`, [{ label: '正文', text: body }]),
+    })
+  }
+  const bm25Ctx = selectKbContext(bigDocs, '保证金什么时候开始交，多少钱？', { directLimitChars: 12_000, topK: 5 })
+  assert.equal(bm25Ctx.mode, 'bm25')
+  assert.equal(bm25Ctx.refs[0].docId, 'd17')
+
+  const hit = searchKbChunks(bigDocs.flatMap((d) => d.chunks), '1500万元 保证金', { topK: 3 })
+  assert.equal(hit[0].chunk.docId, 'd17')
+
+  const vocab = buildKbVocabulary([{ id: 'doc1', name: '报价单.md', chunks: smallChunks }])
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '那个铸轧线设备报价多少？' }], vocab).shouldCheck, true)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '查一下合同里保证金条款' }], new Set(['保证金', '条款', '合同'])).shouldCheck, true)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 2000, text: '好的没问题，我们继续看下一页' }], vocab).shouldCheck, false)
+
+  const recent = [{ text: '铸轧线设备报价是多少钱？', at: Date.now() }]
+  assert.equal(isDuplicateQuery('铸轧线设备报价是多少钱', recent, 45_000, 0.55), true)
+  assert.equal(isDuplicateQuery('项目什么时候进场开工？', recent, 45_000, 0.55), false)
+})
+
+test('MeetingStore isolates temp KB per meeting, masks API keys, and manages reusable packs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-meeting-kb-store-'))
+  try {
+    const store = new MeetingStore(dir)
+    const updatedSettings = store.updateSettings({
+      remoteParserEnabled: true,
+      remoteParserUrl: 'https://parser.example.com/api',
+      remoteParserApiKey: 'super-secret-xyz9',
+    })
+    assert.equal(updatedSettings.remoteParserApiKey, undefined)
+    assert.equal(updatedSettings.remoteParserHasKey, true)
+    assert.equal(updatedSettings.remoteParserApiKeyHint, '****xyz9')
+    // 留空保存不应清空已保存密钥
+    const keepSettings = store.updateSettings({ remoteParserMode: 'always' })
+    assert.equal(keepSettings.remoteParserHasKey, true)
+    assert.equal(store.getSettings().remoteParserApiKey, 'super-secret-xyz9')
+
+    const m1 = store.createMeeting({ title: 'Meeting One' })
+    const m2 = store.createMeeting({ title: 'Meeting Two' })
+    const chunks = chunkDocumentSections('doc_a', '方案.md', [{ label: '正文', text: '一期投资总额 8500 万元。' }])
+    store.addKbDoc(m1.id, { id: 'doc_a', name: '方案.md', ext: '.md', sizeBytes: 100, chunks })
+    assert.equal(store.getMeeting(m1.id).kbDocs.length, 1)
+    assert.equal(store.getMeeting(m2.id).kbDocs.length, 0)
+
+    // 存为常驻资料包并加载到 m2
+    const pack = store.savePackFromMeeting(m1.id, { name: '例会基础包' })
+    assert.equal(pack.docCount, 1)
+    const applied = store.applyPackToMeeting(m2.id, pack.id)
+    assert.equal(applied.addedCount, 1)
+    assert.equal(store.getMeeting(m2.id).kbDocs.length, 1)
+
+    const renamed = store.renamePack(pack.id, { name: '青山基础资料包' })
+    assert.equal(renamed.name, '青山基础资料包')
+
+    // 删除 m1 应连带删除其临时库，但不影响资料包和 m2 副本
+    assert.equal(store.deleteMeeting(m1.id), true)
+    assert.equal(store.getMeetingKb(m1.id).docs.length, 0)
+    assert.equal(store.getMeetingKb(m2.id).docs.length, 1)
+    assert.equal(store.listPacks().length, 1)
+
+    assert.equal(store.deletePack(pack.id), true)
+    assert.equal(store.listPacks().length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('End-to-end KB upload, auto-assist streaming, not-found notice, concurrent 2 questions, pin-note, and /ask fusion', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-meeting-kb-e2e-'))
+  const store = new MeetingStore(dir)
+  store.updateSettings({ kbAssistCooldownSec: 1 })
+  const seenAskSystems = []
+  const sseEvents = []
+  const unsub = store.subscribe((ev) => sseEvents.push(ev))
+
+  let sttTurn = 0
+  const sttReplies = [
+    '请问这个项目进场开工时间定在哪天？',
+    '那食堂每天伙食标准是多少钱？',
+    '另外项目总投资备案金额是多少万元？',
+  ]
+
+  const mockCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'sys', model: 'fast' }) }
+      if (name === 'speechToText') {
+        return {
+          snapshot: () => ({ providers: [{ id: 'mock', name: 'Mock STT', preparation: { phase: 'ready' } }], selection: null }),
+          resolve: (req) => ({ ...req, provider: { info: { id: 'mock' } } }),
+          transcribe: async () => {
+            const text = sttReplies[Math.min(sttTurn++, sttReplies.length - 1)]
+            return { text, audioSeconds: 2, inferenceSeconds: 0.05 }
+          },
+        }
+      }
+      if (name === 'llm') {
+        return {
+          listProviders: () => [{ id: 'sys', name: 'Sys' }],
+          listModels: async () => [{ provider: 'sys', id: 'fast', name: 'Fast' }],
+          prepareCall: async (cfg) => ({
+            config: cfg,
+            stream: async ({ system, messages }) => {
+              const userPrompt = messages[0].content[0].text
+              if (system.includes('会议助手')) {
+                const afterQ = (userPrompt.split('当前提问：')[1] || userPrompt)
+                const currentPart = afterQ.split('参考资料片段：')[0] || afterQ
+                const isMissing = currentPart.includes('伙食标准')
+                const isInvest = currentPart.includes('总投资')
+                const isManual = currentPart.includes('试产节点')
+                const parts = isMissing
+                  ? ['问题：食堂每天伙食标准是多少？\n', '答案：资料库没有该资料\n', '出处：无']
+                  : isInvest
+                    ? ['问题：项目总投资备案金额是多少？\n', '答案：一期总投资备案金额为 8,500 万元。\n', '出处：R1']
+                    : isManual
+                      ? ['问题：试产节点是什么时候？\n', '答案：计划 2027年9月15日 开始试生产。\n', '出处：R1']
+                      : ['问题：项目进场开工日期是什么时候？\n', '答案：项目计划于 2027年3月12日 ', '进场开工，9月15日试生产。\n', '出处：R1, FAKE99']
+                return (async function* () {
+                  for (const chunk of parts) {
+                    await new Promise((r) => setTimeout(r, 25))
+                    yield { type: 'text-delta', text: chunk }
+                  }
+                })()
+              }
+              seenAskSystems.push(userPrompt)
+              return (async function* () {
+                yield { type: 'text-delta', text: '根据《总控计划.md》· 正文，项目 2027年3月12日 进场开工。' }
+              })()
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+  }
+
+  const routes = createMeetingRoutes(mockCtx, store, { getConnection: () => undefined })
+  const routeMap = new Map(routes.map((r) => [r.path, r.handler]))
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname
+    const handler = routeMap.get(pathname)
+    if (!handler) {
+      res.writeHead(404)
+      return res.end('not found')
+    }
+    handler(req, res)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const base = `http://127.0.0.1:${port}/api/meeting-notes`
+
+  try {
+    const health = await (await fetch(`${base}/health`)).json()
+    assert.equal(health.version, '0.2.0')
+
+    const created = await (await fetch(`${base}/meetings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '开工协调会' }),
+    })).json()
+    const id = created.meeting.id
+
+    const docContent = '项目总控计划：2027年3月12日进场开工，2027年9月15日试生产。一期总投资备案金额为 8,500 万元。'
+    const up = await (await fetch(`${base}/kb/upload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        meetingId: id,
+        files: [{
+          name: '总控计划.md',
+          mimeType: 'text/markdown',
+          contentBase64: Buffer.from(docContent, 'utf8').toString('base64'),
+        }],
+      }),
+    })).json()
+    assert.equal(up.ok, true)
+    assert.equal(up.results[0].ok, true)
+    assert.equal(up.meeting.kbDocs.length, 1)
+
+    // 1) 触发第 1 个问题（存在资料），应立刻出现 searching 占位卡 + 流式 delta + 定稿 answered
+    const wav = Buffer.from(encodeWav16k(new Float32Array(16000)))
+    const tr1 = await (await fetch(`${base}/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        meetingId: id,
+        audioBase64: wav.toString('base64'),
+        startMs: 3000,
+        endMs: 5000,
+        autoSummarize: false,
+      }),
+    })).json()
+    assert.equal(tr1.ok, true)
+    // 立刻检查占位卡是否已在 0ms 落盘
+    const immediateAdd = sseEvents.find((e) => e.type === 'assist-added')
+    assert.ok(immediateAdd)
+    assert.equal(immediateAdd.card.status, 'searching')
+
+    let detail
+    for (let i = 0; i < 40; i++) {
+      detail = (await (await fetch(`${base}/meetings/detail?id=${encodeURIComponent(id)}`)).json()).meeting
+      if (detail.assistCards.length === 1 && detail.assistCards[0].status === 'answered') break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.equal(detail.assistCards.length, 1)
+    const card = detail.assistCards[0]
+    assert.equal(card.status, 'answered')
+    assert.equal(card.mode, 'auto')
+    assert.ok(Number.isFinite(card.latencyMs))
+    // 应收到流式 assist-delta 推送
+    assert.ok(sseEvents.some((e) => e.type === 'assist-delta' && e.cardId === card.id))
+    // 宿主侧应过滤掉编造的 FAKE99，仅保留真实映射的 R1
+    assert.equal(card.citations.length, 1)
+    assert.equal(card.citations[0].docName, '总控计划.md')
+
+    // 等待超过 1 秒冷却，验证“无资料明确提示 + 2 路并发不漏题”
+    await new Promise((r) => setTimeout(r, 1050))
+    await fetch(`${base}/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, audioBase64: wav.toString('base64'), startMs: 12000, endMs: 14000, autoSummarize: false }),
+    })
+    await new Promise((r) => setTimeout(r, 1050))
+    await fetch(`${base}/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, audioBase64: wav.toString('base64'), startMs: 22000, endMs: 24000, autoSummarize: false }),
+    })
+    for (let i = 0; i < 40; i++) {
+      detail = (await (await fetch(`${base}/meetings/detail?id=${encodeURIComponent(id)}`)).json()).meeting
+      if (detail.assistCards.length >= 3 && detail.assistCards.every((c) => c.status !== 'searching')) break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.equal(detail.assistCards.length, 3)
+    const missingCard = detail.assistCards.find((c) => c.question.includes('伙食标准'))
+    assert.ok(missingCard)
+    assert.equal(missingCard.status, 'not_found')
+    assert.equal(missingCard.answer, '资料库没有该资料')
+    const investCard = detail.assistCards.find((c) => c.question.includes('总投资'))
+    assert.ok(investCard)
+    assert.equal(investCard.status, 'answered')
+    assert.match(investCard.answer, /8,500/)
+
+    // 一键记入笔记
+    const pin = await (await fetch(`${base}/kb/assist/mutate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, cardId: card.id, action: 'pin-note' }),
+    })).json()
+    assert.equal(pin.ok, true)
+    assert.equal(pin.meeting.notes.length, 1)
+    assert.match(pin.meeting.notes[0].text, /2027年3月12日/)
+
+    // 手动查资料
+    const manual = await (await fetch(`${base}/kb/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, query: '试产节点是什么时候' }),
+    })).json()
+    assert.equal(manual.ok, true)
+    assert.equal(manual.card.mode, 'manual')
+    assert.equal(manual.card.status, 'answered')
+
+    // /ask 自动融合参考资料上下文
+    const ask = await (await fetch(`${base}/ask`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, question: '进场开工是什么时候？' }),
+    })).json()
+    assert.equal(ask.ok, true)
+    assert.ok(seenAskSystems[0].includes('[Local Reference Documents'))
+    assert.ok(seenAskSystems[0].includes('总控计划.md'))
+
+    // Markdown 导出应包含会中资料速答
+    const mdText = await (await fetch(`${base}/export?id=${encodeURIComponent(id)}&format=md`)).text()
+    assert.match(mdText, /## In-Meeting Reference Q&A/)
+  } finally {
+    unsub()
+    server.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Prebuilt KB index benchmark (120 chunks) stays under 10ms per query and filters mic-check noise', () => {
+  const filler = '星海科技项目推进例会纪要涉及设计审查、采购招标、施工组织、安全环保等常规流程说明。'.repeat(10)
+  const docs = []
+  for (let i = 1; i <= 120; i++) {
+    const body = i === 73
+      ? '关键设备参数：华东制造 2200/1800 铸轧机设计产能 8 万吨/年，主电机功率 400kW。'
+      : `${filler} 条目编号 ${i}`
+    docs.push({
+      id: `bench_${i}`,
+      name: `资料_${i}.md`,
+      chunks: chunkDocumentSections(`bench_${i}`, `资料_${i}.md`, [{ label: '正文', text: body }]),
+    })
+  }
+
+  const tBuild0 = performance.now()
+  const idx = createKbSearchIndex(docs)
+  const buildMs = performance.now() - tBuild0
+
+  const queries = [
+    '铸轧机设计产能多少？',
+    '主电机功率多大？',
+    '华东制造 2200 参数是什么？',
+    '条目编号 73 写了啥？',
+    '合同违约金比例是多少？',
+  ]
+  const tSearch0 = performance.now()
+  let firstHitDoc = ''
+  for (let r = 0; r < 20; r++) {
+    const res = selectKbContextFromIndex(idx, queries[r % queries.length], { directLimitChars: 3_500, topK: 4, maxContextChars: 3_200 })
+    if (r === 0) firstHitDoc = res.refs[0]?.docId || ''
+  }
+  const avgSearchMs = (performance.now() - tSearch0) / 20
+  assert.equal(firstHitDoc, 'bench_73')
+  assert.ok(avgSearchMs < 10, `Expected <10ms avg search, got ${avgSearchMs.toFixed(2)}ms`)
+  console.log(`[bench] 120 chunks build=${buildMs.toFixed(2)}ms, avgSearch=${avgSearchMs.toFixed(2)}ms`)
+
+  // 麦克风试音/寒暄噪音过滤
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 1500, text: '喂，能听得到吗？' }], idx.vocab).shouldCheck, false)
+  assert.equal(detectQuestionSignal([{ startMs: 0, endMs: 1500, text: '铸轧机设计产能多少？' }], idx.vocab).shouldCheck, true)
+})
+
+test('Remote KB API client + store masking + 0-local-file live auto-assist + merge + empty not-found', async () => {
+  const seenRequests = []
+  let forceEmpty = false
+
+  const remoteKbServer = createServer(async (req, res) => {
+    const auth = req.headers.authorization || ''
+    const apiKey = req.headers['x-api-key'] || ''
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    seenRequests.push({ method: req.method, path: url.pathname, auth, apiKey })
+
+    if (auth !== 'Bearer rkb-secret-token-8888' && apiKey !== 'rkb-secret-token-8888') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ detail: 'Unauthorized' }))
+    }
+
+    if (req.method === 'GET' && url.pathname === '/ro-api/v1/kb/stats') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ document_count: 18, chunk_count: 420 }))
+    }
+
+    if (req.method === 'POST' && (url.pathname === '/ro-api/v1/kb/search' || url.pathname === '/custom/search')) {
+      let bodyStr = ''
+      for await (const chunk of req) bodyStr += chunk
+      const parsed = JSON.parse(bodyStr || '{}')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (forceEmpty || String(parsed.query || '').includes('班车')) {
+        return res.end(JSON.stringify({ hits: [] }))
+      }
+      return res.end(JSON.stringify({
+        hits: [
+          {
+            knowledge_id: 'kb_001',
+            file_name: '知识_自动摘要.md',
+            content: '这条AI生成文件必须被过滤掉。',
+            score: 0.99,
+          },
+          {
+            knowledge_id: 'kb_002',
+            file_name: '土地挂牌公告.pdf',
+            page: 3,
+            content: '园区公告要求竞买保证金可自 2027年06月15日 起缴纳，金额为 1500 万元。',
+            score: 0.91,
+          },
+        ],
+      }))
+    }
+
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise((resolve) => remoteKbServer.listen(0, '127.0.0.1', resolve))
+  const rkbPort = remoteKbServer.address().port
+  const baseUrl = `http://127.0.0.1:${rkbPort}/ro-api`
+
+  // 1) URL 推导与直连测试（无密钥泄露）
+  assert.equal(resolveRemoteKbUrls(baseUrl).searchUrl, `${baseUrl}/v1/kb/search`)
+  assert.equal(resolveRemoteKbUrls(baseUrl).statsUrl, `${baseUrl}/v1/kb/stats`)
+  assert.equal(resolveRemoteKbUrls(`http://127.0.0.1:${rkbPort}/custom/search`).searchUrl, `http://127.0.0.1:${rkbPort}/custom/search`)
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-meeting-rkb-'))
+  const store = new MeetingStore(dir)
+  const pubSettings = store.updateSettings({
+    kbAssistCooldownSec: 1,
+    remoteKbEnabled: true,
+    remoteKbUrl: baseUrl,
+    remoteKbApiKey: 'rkb-secret-token-8888',
+    remoteKbMode: 'hybrid',
+    remoteKbTopK: 5,
+    remoteKbPriority: 'merge',
+  })
+  assert.equal(pubSettings.remoteKbApiKey, undefined)
+  assert.equal(pubSettings.remoteKbHasKey, true)
+  assert.equal(pubSettings.remoteKbApiKeyHint, '****8888')
+
+  const testRes = await testRemoteKb(store.getSettings())
+  assert.equal(testRes.ok, true)
+  assert.match(testRes.message, /文档 18 份/)
+  assert.match(testRes.message, /分块 420 条/)
+  assert.ok(!JSON.stringify(testRes).includes('rkb-secret-token-8888'))
+
+  // 过滤 知识_*.md 验证
+  const directHits = await searchRemoteKb(store.getSettings(), '保证金')
+  assert.equal(directHits.length, 1)
+  assert.equal(directHits[0].docName, '土地挂牌公告.pdf')
+  assert.equal(directHits[0].source, 'remote_kb')
+
+  // 2) 端到端路由：0 本地文件时依然可自动查远程知识库；本地+远程 merge 归因；空结果写「资料库没有该资料」
+  let sttTurn = 0
+  const sttMsgs = [
+    '土地挂牌保证金什么时候可以开始交？',
+    '公司班车每天几点发车？',
+    '保证金金额和本地计划开工日期分别是什么？',
+  ]
+  const mockCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'sys', model: 'fast' }) }
+      if (name === 'speechToText') {
+        return {
+          snapshot: () => ({ providers: [{ id: 'mock', name: 'Mock', preparation: { phase: 'ready' } }], selection: null }),
+          resolve: (req) => ({ ...req, provider: { info: { id: 'mock' } } }),
+          transcribe: async () => ({ text: sttMsgs[Math.min(sttTurn++, sttMsgs.length - 1)], audioSeconds: 2, inferenceSeconds: 0.05 }),
+        }
+      }
+      if (name === 'llm') {
+        return {
+          listProviders: () => [{ id: 'sys', name: 'Sys' }],
+          listModels: async () => [{ provider: 'sys', id: 'fast', name: 'Fast' }],
+          prepareCall: async (cfg) => ({
+            config: cfg,
+            stream: async ({ messages }) => {
+              const prompt = messages[0].content[0].text
+              const hasLocal = prompt.includes('本地总控.md')
+              const reply = hasLocal
+                ? '问题：保证金金额和本地计划开工日期分别是多少？\n答案：保证金 1500 万元，计划 2027年3月12日 进场开工。\n出处：R1, R2'
+                : '问题：土地挂牌保证金什么时候可以开始交？\n答案：可自 2027年06月15日 起缴纳，金额 1500 万元。\n出处：R1'
+              return (async function* () {
+                yield { type: 'text-delta', text: reply }
+              })()
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+  }
+
+  const routes = createMeetingRoutes(mockCtx, store, { getConnection: () => undefined })
+  const routeMap = new Map(routes.map((r) => [r.path, r.handler]))
+  const hostServer = createServer((req, res) => {
+    const handler = routeMap.get(new URL(req.url || '/', 'http://127.0.0.1').pathname)
+    if (!handler) {
+      res.writeHead(404)
+      return res.end('not found')
+    }
+    handler(req, res)
+  })
+  await new Promise((resolve) => hostServer.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${hostServer.address().port}/api/meeting-notes`
+
+  try {
+    // 测试连接路由不泄露 Key
+    const apiTest = await (await fetch(`${base}/kb/test-remote-kb`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ remoteKbUrl: baseUrl }),
+    })).json()
+    assert.equal(apiTest.ok, true)
+    assert.ok(!JSON.stringify(apiTest).includes('rkb-secret-token-8888'))
+
+    const created = await (await fetch(`${base}/meetings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '远程库测试会' }),
+    })).json()
+    const id = created.meeting.id
+    const wav = Buffer.from(encodeWav16k(new Float32Array(16000)))
+
+    // A) 0 本地文件 + 启用远程知识库 -> 自动出答且 source === 'remote_kb'
+    await fetch(`${base}/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, audioBase64: wav.toString('base64'), startMs: 1000, endMs: 3000, autoSummarize: false }),
+    })
+    let detail
+    for (let i = 0; i < 40; i++) {
+      detail = (await (await fetch(`${base}/meetings/detail?id=${encodeURIComponent(id)}`)).json()).meeting
+      if (detail.assistCards.length === 1 && detail.assistCards[0].status === 'answered') break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.equal(detail.assistCards[0].citations[0].source, 'remote_kb')
+    assert.equal(detail.assistCards[0].citations[0].docName, '土地挂牌公告.pdf')
+
+    // B) 远程返回空 hits -> 秒回「资料库没有该资料」
+    await new Promise((r) => setTimeout(r, 1050))
+    await fetch(`${base}/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, audioBase64: wav.toString('base64'), startMs: 10000, endMs: 12000, autoSummarize: false }),
+    })
+    for (let i = 0; i < 40; i++) {
+      detail = (await (await fetch(`${base}/meetings/detail?id=${encodeURIComponent(id)}`)).json()).meeting
+      if (detail.assistCards.length === 2 && detail.assistCards.every((c) => c.status !== 'searching')) break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    const emptyCard = detail.assistCards.find((c) => c.question.includes('班车'))
+    assert.ok(emptyCard)
+    assert.equal(emptyCard.status, 'not_found')
+    assert.equal(emptyCard.answer, '资料库没有该资料')
+
+    // C) 上传 1 份本地文件，测试 merge 同时融合本地与远程来源
+    await fetch(`${base}/kb/upload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        meetingId: id,
+        files: [{
+          name: '本地总控.md',
+          mimeType: 'text/markdown',
+          contentBase64: Buffer.from('计划 2027年3月12日 进场开工。', 'utf8').toString('base64'),
+        }],
+      }),
+    })
+    await new Promise((r) => setTimeout(r, 1050))
+    await fetch(`${base}/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ meetingId: id, audioBase64: wav.toString('base64'), startMs: 20000, endMs: 22000, autoSummarize: false }),
+    })
+    for (let i = 0; i < 40; i++) {
+      detail = (await (await fetch(`${base}/meetings/detail?id=${encodeURIComponent(id)}`)).json()).meeting
+      if (detail.assistCards.length === 3 && detail.assistCards.every((c) => c.status !== 'searching')) break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    const mergeCard = detail.assistCards.find((c) => c.question.includes('开工日期'))
+    assert.ok(mergeCard)
+    assert.ok(mergeCard.citations.some((c) => c.source === 'local' && c.docName === '本地总控.md'))
+    assert.ok(mergeCard.citations.some((c) => c.source === 'remote_kb' && c.docName === '土地挂牌公告.pdf'))
+    assert.ok(seenRequests.length >= 4)
+  } finally {
+    hostServer.close()
+    remoteKbServer.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Pinyin homophone correction, dual-channel BM25 retrieval, STT hotword passthrough & fallback, and LLM term hints', async () => {
+  // 1) 拼音映射与模糊音归一化校验
+  assert.equal(charToPinyin('铸'), charToPinyin('注'))
+  assert.equal(charToPinyin('注'), charToPinyin('主'))
+  assert.equal(charToPinyin('轧'), charToPinyin('闸'))
+  assert.equal(charToPinyin('闸'), charToPinyin('扎'))
+  assert.equal(charToPinyin('盂'), charToPinyin('于'))
+  assert.equal(charToPinyin('于'), charToPinyin('余'))
+  assert.equal(charToPinyin('地'), charToPinyin('底'))
+  assert.equal(charToPinyin('勘'), charToPinyin('看'))
+  assert.equal(charToPinyin('铝'), charToPinyin('绿'))
+  assert.equal(charToPinyin('绿'), charToPinyin('滤'))
+  assert.equal(charToPinyin('铬'), charToPinyin('格'))
+  assert.deepEqual(textToPinyinList('铸轧机'), ['zhu', 'zha', 'ji'])
+  assert.equal(toFuzzyPinyin('zhu'), toFuzzyPinyin('zu'))
+  assert.equal(toFuzzyPinyin('zhan'), toFuzzyPinyin('zhang'))
+
+  // 2) 自动专词提取 + 同音秒纠（不误改日常词语）
+  const docs = [
+    {
+      id: 'd1',
+      name: '青山基地技术方案.md',
+      chunks: chunkDocumentSections('d1', '青山基地技术方案.md', [{
+        label: '正文',
+        text: '星海科技采购华东制造 2200/1800 铸轧机与 AlphaMill 连铸连轧机，目前地勘工作已进入收尾阶段。铸轧机报价 3200 万元，青山基地地勘报告下周出。',
+      }]),
+    },
+  ]
+  const terms = extractDomainTerms({
+    title: '青山铸轧机地勘协调会',
+    docs,
+    glossaryText: '星还科技=星海科技',
+    maxTerms: 40,
+  })
+  assert.ok(terms.includes('星海科技'))
+  assert.ok(terms.includes('铸轧机'))
+  assert.ok(terms.includes('青山'))
+  assert.ok(terms.includes('地勘'))
+  assert.ok(terms.includes('AlphaMill'))
+
+  const tCorr0 = performance.now()
+  const fixed = correctTranscriptWithDomainTerms(
+    '今天星还科技的清山项目底勘报告出了，alpha mill 和注闸机报价多少？',
+    terms,
+  )
+  const corrMs = performance.now() - tCorr0
+  assert.match(fixed, /星海科技/)
+  assert.match(fixed, /青山/)
+  assert.match(fixed, /地勘/)
+  assert.match(fixed, /AlphaMill/)
+  assert.match(fixed, /铸轧机/)
+  assert.ok(corrMs < 2, `Expected homophone correction < 2ms, got ${corrMs.toFixed(3)}ms`)
+  console.log(`[bench] homophone correction=${corrMs.toFixed(3)}ms`)
+
+  // 日常高频词保护：不应被误改
+  const dailySentence = '我们主要核对一下方案进度，时间安排没有问题。'
+  assert.equal(correctTranscriptWithDomainTerms(dailySentence, terms), dailySentence)
+
+  // 3) 双通道 BM25（汉字 + 拼音）：用错别字查询仍 100% 命中目标文档
+  const filler = '常规行政管理、安全教育、考勤制度与会议室预订说明。'.repeat(18)
+  const bigDocs = []
+  for (let i = 1; i <= 120; i++) {
+    const body = i === 58
+      ? '青山一期铸轧机设备报价 3200 万元，地勘最新进展已完成 80%。'
+      : `${filler} 序号${i}`
+    bigDocs.push({
+      id: `py_${i}`,
+      name: `资料_${i}.md`,
+      chunks: chunkDocumentSections(`py_${i}`, `资料_${i}.md`, [{ label: '正文', text: body }]),
+    })
+  }
+  const pyIndex = createKbSearchIndex(bigDocs)
+  const tPy0 = performance.now()
+  let typoHit1 = ''
+  let typoHit2 = ''
+  for (let r = 0; r < 10; r++) {
+    const r1 = selectKbContextFromIndex(pyIndex, '注闸机报价多少', { directLimitChars: 3_500, topK: 4 })
+    const r2 = selectKbContextFromIndex(pyIndex, '清山底勘进展', { directLimitChars: 3_500, topK: 4 })
+    if (r === 0) {
+      typoHit1 = r1.refs[0]?.docId || ''
+      typoHit2 = r2.refs[0]?.docId || ''
+    }
+  }
+  const avgDualMs = (performance.now() - tPy0) / 20
+  assert.equal(typoHit1, 'py_58')
+  assert.equal(typoHit2, 'py_58')
+  assert.ok(avgDualMs < 5, `Expected dual-channel BM25 < 5ms, got ${avgDualMs.toFixed(2)}ms`)
+  console.log(`[bench] dual-channel BM25 (120 chunks) avgSearch=${avgDualMs.toFixed(2)}ms`)
+
+  // 4) STT 热词透传 + 严格校验引擎安全回退
+  const seenPrompts = []
+  const sttPassCtx = {
+    get(name) {
+      if (name === 'speechToText') {
+        return {
+          snapshot: () => ({ providers: [], selection: null }),
+          resolve: (req) => {
+            seenPrompts.push(req.prompt)
+            return { ...req, provider: { info: { id: 'mock-hotword' } } }
+          },
+          transcribe: async () => ({ text: '清山注闸机怎么样', audioSeconds: 1, inferenceSeconds: 0.05 }),
+        }
+      }
+      return undefined
+    },
+  }
+  const wav = Buffer.from(encodeWav16k(new Float32Array(16000)))
+  const sttRes = await transcribeAudioChunk(sttPassCtx, wav, { domainTerms: terms })
+  assert.ok(seenPrompts[0] && seenPrompts[0].includes('铸轧机'))
+  assert.equal(sttRes.text, '青山铸轧机怎么样')
+
+  // 模拟严格拒绝 prompt 字段的语音引擎 -> 自动回退
+  let fallbackCalls = 0
+  const sttStrictCtx = {
+    get(name) {
+      if (name === 'speechToText') {
+        return {
+          snapshot: () => ({ providers: [], selection: null }),
+          resolve: (req) => {
+            fallbackCalls += 1
+            if ('prompt' in req) throw new Error('Unexpected field prompt')
+            return { ...req, provider: { info: { id: 'strict-stt' } } }
+          },
+          transcribe: async () => ({ text: '底勘已启动', audioSeconds: 1, inferenceSeconds: 0.05 }),
+        }
+      }
+      return undefined
+    },
+  }
+  const strictRes = await transcribeAudioChunk(sttStrictCtx, wav, { domainTerms: terms })
+  assert.equal(fallbackCalls, 2)
+  assert.equal(strictRes.text, '地勘已启动')
+
+  // 5) LLM Prompt 包含专有名词提示
+  const seenUserPrompts = []
+  const llmCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'sys', model: 'fast' }) }
+      if (name === 'llm') {
+        return {
+          prepareCall: async (cfg) => ({
+            config: cfg,
+            stream: async ({ messages }) => {
+              seenUserPrompts.push(messages[0].content[0].text)
+              return (async function* () {
+                yield { type: 'text-delta', text: '回答内容' }
+              })()
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+  }
+  await askAboutMeeting(
+    llmCtx,
+    { id: 'm', title: 'Test', durationMs: 5000, segments: [], notes: [], qa: [] },
+    '注闸机进展',
+    { domainTerms: terms },
+  )
+  assert.ok(seenUserPrompts[0].includes('已知专有名词：'))
+  assert.ok(seenUserPrompts[0].includes('铸轧机'))
 })

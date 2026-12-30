@@ -6,6 +6,7 @@
  * plugin) without hardcoding any proprietary endpoint or local binary.
  */
 import { applyGlossary, parseGlossaryRules } from '../shared/glossary.js'
+import { correctTranscriptWithDomainTerms } from './kbIndex.js'
 
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024 // 4 MiB (~128 seconds at 16kHz PCM16)
 const MAX_CHUNK_SECONDS = 120
@@ -112,9 +113,30 @@ export function isMeaningfulTranscript(text) {
   return stripped.length > 0
 }
 
+function buildHotwordPrompt(domainTerms, glossaryRules) {
+  const unique = []
+  const seen = new Set()
+  const add = (w) => {
+    const clean = String(w || '').trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    unique.push(clean)
+  }
+  for (const r of Array.isArray(glossaryRules) ? glossaryRules : []) add(r.to)
+  for (const t of Array.isArray(domainTerms) ? domainTerms : []) add(t)
+  if (unique.length === 0) return ''
+  let out = ''
+  for (const word of unique) {
+    const next = out ? `${out}、${word}` : word
+    if (next.length > 200) break
+    out = next
+  }
+  return out
+}
+
 /**
  * Transcribe one 16kHz mono PCM16 WAV chunk via DSH's `speechToText` service
- * and apply the user's custom glossary replacement rules.
+ * and apply custom glossary rules + zero-latency pinyin homophone correction.
  */
 export async function transcribeAudioChunk(ctx, wavBuffer, options = {}, signal) {
   const audioSeconds = validateCanonicalWave(wavBuffer)
@@ -123,13 +145,27 @@ export async function transcribeAudioChunk(ctx, wavBuffer, options = {}, signal)
     throw new Error('Speech-to-text service unavailable. Enable @deepseek-ai/dsh-experimental-voice-input-bundle in your DSH profile.')
   }
 
-  const request = {
+  const rules = parseGlossaryRules(options.glossaryText || '')
+  const domainTerms = Array.isArray(options.domainTerms) ? options.domainTerms : []
+  const hotwordPrompt = buildHotwordPrompt(domainTerms, rules)
+
+  const baseRequest = {
     audio: new Uint8Array(wavBuffer.buffer, wavBuffer.byteOffset, wavBuffer.byteLength),
     ...(options.providerId && options.providerId !== 'auto' ? { providerId: options.providerId } : {}),
     ...(options.language ? { language: options.language } : {}),
   }
 
-  const spec = stt.resolve(request)
+  // 尝试透传热词 prompt 给支持热词的语音引擎；若对方严格校验入参则立即安全降级
+  let spec
+  if (hotwordPrompt) {
+    try {
+      spec = stt.resolve({ ...baseRequest, prompt: hotwordPrompt })
+    } catch {
+      spec = stt.resolve(baseRequest)
+    }
+  } else {
+    spec = stt.resolve(baseRequest)
+  }
   const resolvedProviderId = spec?.provider?.info?.id || options.providerId || 'auto'
 
   const timeoutController = new AbortController()
@@ -140,8 +176,8 @@ export async function transcribeAudioChunk(ctx, wavBuffer, options = {}, signal)
   try {
     const result = await stt.transcribe(spec, timeoutController.signal)
     const rawText = String(result?.text || '').trim()
-    const rules = parseGlossaryRules(options.glossaryText || '')
-    const correctedText = applyGlossary(rawText, rules)
+    const glossaryFixed = applyGlossary(rawText, rules)
+    const correctedText = correctTranscriptWithDomainTerms(glossaryFixed, domainTerms)
     return {
       rawText,
       text: correctedText,
